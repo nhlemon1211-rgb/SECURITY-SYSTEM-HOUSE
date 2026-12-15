@@ -1,0 +1,471 @@
+<title>Đấu dây Security Cam</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@500&display=swap">
+<style>
+/* Layout: bản vẽ kỹ thuật — một sơ đồ lớn (cuộn ngang trên điện thoại), dưới là bảng chân theo từng board */
+:root {
+  --bg: #f3f6f5; --fg: #16201c; --muted: #5a6762; --card: #ffffff; --line: #d6dedb; --grid: #e6ecea;
+  --accent: #0f766e; --warn: #b42318; --warn-bg: #fdecea;
+  --c5v: #d62828; --cgnd: #1f2421; --csig: #c27100; --clcd: #2b8a3e; --cuart: #1d5fd1; --copt: #8a9691;
+  --f-display: "Barlow", "Arial Narrow", system-ui, sans-serif;
+  --f-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0e1412; --fg: #e2eae7; --muted: #93a29d; --card: #161f1c; --line: #2a3632; --grid: #1c2623;
+    --accent: #2dd4bf; --warn: #ff8a7a; --warn-bg: #3a1714;
+    --c5v: #ff5c5c; --cgnd: #c9d2ce; --csig: #f2a93b; --clcd: #5fd17a; --cuart: #6ea2ff; --copt: #7d8a85;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0e1412; --fg: #e2eae7; --muted: #93a29d; --card: #161f1c; --line: #2a3632; --grid: #1c2623;
+  --accent: #2dd4bf; --warn: #ff8a7a; --warn-bg: #3a1714;
+  --c5v: #ff5c5c; --cgnd: #c9d2ce; --csig: #f2a93b; --clcd: #5fd17a; --cuart: #6ea2ff; --copt: #7d8a85;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--fg); font: 15px/1.6 var(--f-body);
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 28px 48px;
+}
+.wrap { max-width: 1240px; margin: 0 auto; display: grid; gap: 28px; }
+h1, h2 { font-family: var(--f-display); text-wrap: balance; margin: 0; letter-spacing: .01em; }
+h1 { font-size: clamp(28px, 4vw, 40px); line-height: 1.1; }
+h2 { font-size: 22px; }
+.lede { color: var(--muted); max-width: 68ch; margin: 6px 0 0; }
+.eyebrow { font: 600 12px/1 var(--f-body); letter-spacing: .12em; text-transform: uppercase; color: var(--accent); }
+header { display: grid; gap: 8px; }
+
+.legend { display: flex; flex-wrap: wrap; gap: 10px 18px; font-size: 13.5px; }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.legend i { width: 28px; height: 0; border-top: 4px solid; display: inline-block; border-radius: 2px; }
+.legend i.dash { border-top-style: dashed; }
+
+.warns { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+.warn { background: var(--warn-bg); border-left: 4px solid var(--warn); padding: 12px 14px; border-radius: 4px; min-width: 0; }
+.warn b { color: var(--warn); display: block; font-size: 14px; margin-bottom: 2px; }
+.warn p { margin: 0; font-size: 14px; }
+
+.sheet { background: var(--card); border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; }
+.sheet svg { display: block; min-width: 1100px; width: 100%; height: auto; }
+.hint { color: var(--muted); font-size: 13px; margin: 6px 0 0; }
+
+svg text { font-family: var(--f-body); }
+.bt { fill: #fff; font: 700 15px var(--f-display); letter-spacing: .02em; }
+.bs { fill: rgba(255,255,255,.78); font-size: 11.5px; }
+.pl { fill: #f2f6ff; font: 500 11px var(--f-mono); }
+.pd { fill: var(--muted); font: 500 11px var(--f-mono); }
+.rl { fill: var(--fg); font: 500 11px var(--f-mono); }
+.rail-l { font: 700 13px var(--f-mono); }
+.w { fill: none; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+.w5v { stroke: var(--c5v); stroke-width: 3.2; }
+.wgnd { stroke: var(--cgnd); stroke-width: 3.2; }
+.wsig { stroke: var(--csig); }
+.wlcd { stroke: var(--clcd); }
+.wuart { stroke: var(--cuart); stroke-width: 3; }
+.wopt { stroke: var(--copt); stroke-dasharray: 5 4; }
+.d5v { fill: var(--c5v); } .dgnd { fill: var(--cgnd); } .duart { fill: var(--cuart); }
+.res { fill: #e4c77a; stroke: #6b5a1e; stroke-width: 1; }
+.restx { fill: #3b300c; font: 600 10px var(--f-mono); }
+.warn-t { fill: #ffb4a8; font: 600 11px var(--f-body); }
+.grid-bg { fill: url(#grid); }
+
+.tables { display: grid; gap: 18px; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); }
+.tcard { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 16px 18px; min-width: 0; }
+.tcard h3 { font: 700 17px var(--f-display); margin: 0 0 10px; display: flex; align-items: center; gap: 10px; }
+.tcard h3 .sw { width: 12px; height: 12px; border-radius: 2px; }
+.tscroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+th, td { text-align: left; padding: 5px 8px 5px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-size: 11.5px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); font-weight: 600; }
+td code, li code { font: 500 12.5px var(--f-mono); }
+td.sub { color: var(--muted); font-size: 12.5px; padding-top: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; border-bottom: 0; }
+.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+
+.cols { display: grid; gap: 18px; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); }
+ol, ul { margin: 0; padding-left: 20px; display: grid; gap: 6px; }
+.src { color: var(--muted); font-size: 13px; }
+.src ul { gap: 2px; }
+.to92 { display: grid; gap: 18px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+.to92 svg { display: block; width: 100%; max-width: 280px; height: auto; margin: 4px auto 10px; }
+.to92 text { font: 700 15px var(--f-mono); }
+.pinE { fill: var(--cgnd); } .pinC { fill: var(--csig); } .pinB { fill: var(--c5v); }
+.tag { font: 600 11.5px var(--f-body); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+</style>
+
+<div class="wrap">
+  <header>
+    <div class="eyebrow">Đồ án ESP32 · bản chuẩn 30/10/2026</div>
+    <h1>Đấu dây Security Cam</h1>
+    <p class="lede">Sơ đồ cho bộ linh kiện thật: Arduino UNO (nút 5V) ⇄ NodeMCU-32 (điều khiển) ⇄ ESP32-CAM (camera, Telegram). Tên chân lấy đúng theo chữ in trên từng board. Lắp khi đã rút hết dây USB.</p>
+  </header>
+
+  <div class="legend" aria-label="Chú giải màu dây">
+    <span><i style="border-color:var(--c5v)"></i>5V nguồn</span>
+    <span><i style="border-color:var(--cgnd)"></i>GND</span>
+    <span><i style="border-color:var(--csig)"></i>Tín hiệu cảm biến / còi</span>
+    <span><i style="border-color:var(--clcd)"></i>Bus LCD</span>
+    <span><i style="border-color:var(--cuart)"></i>UART (mũi tên = hướng dữ liệu)</span>
+    <span><i class="dash" style="border-color:var(--copt)"></i>Tuỳ chọn</span>
+    <span><svg width="12" height="12" aria-hidden="true"><circle cx="6" cy="6" r="5" fill="var(--fg)"/></svg>Chấm tròn = mối nối; dây cắt nhau không có chấm = không nối</span>
+  </div>
+
+  <div class="warns">
+    <div class="warn"><b>Không nối thẳng D3 (UNO) vào NodeMCU</b><p>D3 ra 5V, chân ESP32 chỉ chịu 3.3V. Bắt buộc đi qua cầu chia R1 1kΩ / R2 2kΩ, đo điểm X ≈ 3.3V rồi mới nối vào P26.</p></div>
+    <div class="warn"><b>IO12 của ESP32-CAM chỉ làm TX</b><p>IO12 là chân strapping. Nếu bị kéo lên HIGH lúc khởi động, ESP32 đặt flash về 1.8V và không boot.</p></div>
+    <div class="warn"><b>GND chung cho cả 3 board</b><p>Thiếu dây GND chung thì UART không chạy, cảm biến đọc sai.</p></div>
+  </div>
+
+  <section>
+    <div class="sheet">
+      <svg viewBox="0 0 1220 915" role="img" aria-label="Sơ đồ đấu dây ba board Arduino UNO, NodeMCU-32 và ESP32-CAM cùng các cảm biến">
+        <defs>
+          <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+            <path d="M20 0H0V20" fill="none" stroke="var(--grid)" stroke-width="1"/>
+          </pattern>
+          <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0 0L10 5L0 10z" fill="var(--cuart)"/>
+          </marker>
+        </defs>
+        <rect class="grid-bg" x="0" y="0" width="1220" height="915"/>
+
+        <!-- ===== Thanh nguồn breadboard ===== -->
+        <text x="324" y="142" text-anchor="end" class="rail-l" fill="var(--c5v)">+5V</text>
+        <text x="356" y="142" class="rail-l" fill="var(--cgnd)">GND</text>
+        <line class="w w5v" x1="330" y1="150" x2="330" y2="760"/>
+        <line class="w wgnd" x1="350" y1="150" x2="350" y2="880"/>
+        <text x="340" y="125" text-anchor="middle" class="pd">thanh nguồn breadboard</text>
+        <!-- GND chung -->
+        <line class="w wgnd" x1="350" y1="880" x2="1120" y2="880"/>
+        <text x="735" y="904" text-anchor="middle" class="rl" font-weight="600">GND CHUNG — nối GND của cả 3 board</text>
+
+        <!-- ===== PIR ===== -->
+        <rect x="40" y="255" width="190" height="70" rx="6" fill="#2552b8"/>
+        <text x="54" y="282" class="bt">PIR HC-SR501</text>
+        <text x="54" y="300" class="bs">jumper vàng: H</text>
+        <text x="222" y="274" text-anchor="end" class="pl">VCC</text>
+        <text x="222" y="294" text-anchor="end" class="pl">OUT</text>
+        <text x="222" y="314" text-anchor="end" class="pl">GND</text>
+        <line class="w w5v" x1="230" y1="270" x2="330" y2="270"/><circle class="d5v" cx="330" cy="270" r="4.5"/>
+        <line class="w wsig" x1="230" y1="290" x2="420" y2="290"/>
+        <line class="w wgnd" x1="230" y1="310" x2="350" y2="310"/><circle class="dgnd" cx="350" cy="310" r="4.5"/>
+
+        <!-- ===== SRF05 ===== -->
+        <rect x="40" y="340" width="190" height="110" rx="6" fill="#2a4fa3"/>
+        <text x="54" y="372" class="bt">HY-SRF05</text>
+        <text x="54" y="390" class="bs">siêu âm · khung cửa</text>
+        <text x="222" y="359" text-anchor="end" class="pl">Vcc</text>
+        <text x="222" y="379" text-anchor="end" class="pl">Trig</text>
+        <text x="222" y="399" text-anchor="end" class="pl">Echo</text>
+        <text x="222" y="419" text-anchor="end" class="pl">OUT</text>
+        <text x="222" y="439" text-anchor="end" class="pl">GND</text>
+        <line class="w w5v" x1="230" y1="355" x2="330" y2="355"/><circle class="d5v" cx="330" cy="355" r="4.5"/>
+        <line class="w wsig" x1="230" y1="375" x2="420" y2="375"/>
+        <line class="w wsig" x1="230" y1="395" x2="420" y2="395"/>
+        <line class="w wopt" x1="230" y1="415" x2="248" y2="415"/>
+        <text x="253" y="419" class="pd">✕ để trống</text>
+        <line class="w wgnd" x1="230" y1="435" x2="350" y2="435"/><circle class="dgnd" cx="350" cy="435" r="4.5"/>
+
+        <!-- ===== LCD 1602A ===== -->
+        <rect x="40" y="470" width="190" height="225" rx="6" fill="#2e7d32"/>
+        <text x="54" y="510" class="bt">LCD 1602A</text>
+        <text x="54" y="528" class="bs">song song 4-bit</text>
+        <text x="54" y="546" class="bs">D0–D3: để trống</text>
+        <text x="54" y="564" class="bs">số chân 1→16</text>
+        <text x="222" y="489" text-anchor="end" class="pl">1 VSS</text>
+        <text x="222" y="504" text-anchor="end" class="pl">2 VDD</text>
+        <text x="222" y="519" text-anchor="end" class="pl">3 V0</text>
+        <text x="222" y="539" text-anchor="end" class="pl">4 RS</text>
+        <text x="222" y="554" text-anchor="end" class="pl">5 RW</text>
+        <text x="222" y="569" text-anchor="end" class="pl">6 E</text>
+        <text x="222" y="589" text-anchor="end" class="pl">11 D4</text>
+        <text x="222" y="604" text-anchor="end" class="pl">12 D5</text>
+        <text x="222" y="619" text-anchor="end" class="pl">13 D6</text>
+        <text x="222" y="634" text-anchor="end" class="pl">14 D7</text>
+        <text x="222" y="659" text-anchor="end" class="pl">15 A</text>
+        <text x="222" y="679" text-anchor="end" class="pl">16 K</text>
+        <line class="w wgnd" x1="230" y1="485" x2="350" y2="485"/><circle class="dgnd" cx="350" cy="485" r="4.5"/>
+        <line class="w w5v" x1="230" y1="500" x2="330" y2="500"/><circle class="d5v" cx="330" cy="500" r="4.5"/>
+        <!-- V0 → biến trở VR1 -->
+        <line class="w wlcd" x1="230" y1="515" x2="252" y2="515"/>
+        <rect x="252" y="507" width="50" height="17" rx="3" fill="#5b6470"/>
+        <text x="277" y="519" text-anchor="middle" class="pl" font-size="10">VR1 10k</text>
+        <line class="w w5v" x1="302" y1="510" x2="330" y2="510"/><circle class="d5v" cx="330" cy="510" r="4.5"/>
+        <line class="w wgnd" x1="302" y1="521" x2="350" y2="521"/><circle class="dgnd" cx="350" cy="521" r="4.5"/>
+        <line class="w wlcd" x1="230" y1="535" x2="420" y2="535"/>
+        <line class="w wgnd" x1="230" y1="550" x2="350" y2="550"/><circle class="dgnd" cx="350" cy="550" r="4.5"/>
+        <line class="w wlcd" x1="230" y1="565" x2="420" y2="565"/>
+        <line class="w wlcd" x1="230" y1="585" x2="420" y2="585"/>
+        <line class="w wlcd" x1="230" y1="600" x2="420" y2="600"/>
+        <line class="w wlcd" x1="230" y1="615" x2="420" y2="615"/>
+        <line class="w wlcd" x1="230" y1="630" x2="420" y2="630"/>
+        <!-- đèn nền A qua R4 -->
+        <line class="w w5v" x1="230" y1="655" x2="255" y2="655"/>
+        <rect class="res" x="255" y="647" width="46" height="16" rx="3"/>
+        <text x="278" y="659" text-anchor="middle" class="restx">R4 220Ω</text>
+        <line class="w w5v" x1="301" y1="655" x2="330" y2="655"/><circle class="d5v" cx="330" cy="655" r="4.5"/>
+        <line class="w wgnd" x1="230" y1="675" x2="350" y2="675"/><circle class="dgnd" cx="350" cy="675" r="4.5"/>
+
+        <!-- ===== Còi + S8050 ===== -->
+        <rect x="110" y="715" width="120" height="45" rx="6" fill="#202020"/>
+        <text x="122" y="743" class="bt" font-size="14">Còi 3–24V</text>
+        <text x="222" y="734" text-anchor="end" class="pl">+</text>
+        <line class="w w5v" x1="230" y1="730" x2="330" y2="730"/><circle class="d5v" cx="330" cy="730" r="4.5"/>
+        <text x="240" y="724" class="pd">dây đỏ</text>
+        <line class="w wsig" x1="170" y1="760" x2="170" y2="790"/>
+        <text x="178" y="779" class="pd">dây đen</text>
+        <rect x="110" y="790" width="100" height="60" rx="6" fill="#4b5563"/>
+        <text x="170" y="803" text-anchor="middle" class="pl">C</text>
+        <text x="160" y="822" text-anchor="middle" class="bt" font-size="13">Q1 S8050</text>
+        <text x="160" y="836" text-anchor="middle" class="bs" font-size="9.5">/ 2SC1815-GR</text>
+        <text x="205" y="824" text-anchor="end" class="pl">B</text>
+        <text x="170" y="846" text-anchor="middle" class="pl">E</text>
+        <line class="w wsig" x1="210" y1="820" x2="252" y2="820"/>
+        <rect class="res" x="252" y="812" width="50" height="16" rx="3"/>
+        <text x="277" y="824" text-anchor="middle" class="restx">R3 1kΩ</text>
+        <line class="w wsig" x1="302" y1="820" x2="420" y2="820"/>
+        <line class="w wgnd" x1="170" y1="850" x2="170" y2="865"/>
+        <line class="w wgnd" x1="170" y1="865" x2="350" y2="865"/><circle class="dgnd" cx="350" cy="865" r="4.5"/>
+
+        <!-- ===== Arduino UNO ===== -->
+        <rect x="420" y="150" width="180" height="720" rx="8" fill="#1e4f9c"/>
+        <text x="510" y="186" text-anchor="middle" class="bt" font-size="17">Arduino UNO</text>
+        <text x="510" y="204" text-anchor="middle" class="bs">ATmega328P · nút 5V</text>
+        <text x="430" y="234" class="pl">5V</text>
+        <text x="430" y="254" class="pl">GND</text>
+        <text x="430" y="294" class="pl">D4</text>
+        <text x="430" y="379" class="pl">D5</text>
+        <text x="430" y="399" class="pl">D6</text>
+        <text x="430" y="539" class="pl">D7</text>
+        <text x="430" y="569" class="pl">D8</text>
+        <text x="430" y="589" class="pl">D9</text>
+        <text x="430" y="604" class="pl">D10</text>
+        <text x="430" y="619" class="pl">D11</text>
+        <text x="430" y="634" class="pl">D12</text>
+        <text x="430" y="824" class="pl">A0</text>
+        <text x="590" y="304" text-anchor="end" class="pl">D2 RX</text>
+        <text x="590" y="344" text-anchor="end" class="pl">D3 TX</text>
+        <text x="510" y="740" text-anchor="middle" class="bs">USB ← máy tính</text>
+        <text x="510" y="756" text-anchor="middle" class="bs">SoftwareSerial 9600</text>
+        <line class="w w5v" x1="420" y1="230" x2="330" y2="230"/><circle class="d5v" cx="330" cy="230" r="4.5"/>
+        <line class="w wgnd" x1="420" y1="250" x2="350" y2="250"/><circle class="dgnd" cx="350" cy="250" r="4.5"/>
+
+        <!-- ===== UART UNO ⇄ NodeMCU ===== -->
+        <line class="w wuart" x1="780" y1="300" x2="603" y2="300" marker-end="url(#arr)"/>
+        <text x="690" y="292" text-anchor="middle" class="rl">P27 → D2 (3.3V vào UNO: OK)</text>
+        <line class="w wuart" x1="600" y1="340" x2="625" y2="340"/>
+        <rect class="res" x="625" y="332" width="50" height="16" rx="3"/>
+        <text x="650" y="344" text-anchor="middle" class="restx">R1 1kΩ</text>
+        <line class="w wuart" x1="675" y1="340" x2="705" y2="340"/>
+        <circle class="duart" cx="705" cy="340" r="5"/>
+        <line class="w wuart" x1="705" y1="340" x2="777" y2="340" marker-end="url(#arr)"/>
+        <text x="713" y="362" class="rl" font-weight="600">X ≈ 3.3V</text>
+        <line class="w wgnd" x1="705" y1="345" x2="705" y2="385"/>
+        <rect class="res" x="697" y="385" width="16" height="50" rx="3"/>
+        <text x="722" y="407" class="restx" style="fill:var(--fg)">R2</text>
+        <text x="722" y="421" class="restx" style="fill:var(--fg)">2kΩ</text>
+        <line class="w wgnd" x1="705" y1="435" x2="705" y2="880"/><circle class="dgnd" cx="705" cy="880" r="4.5"/>
+
+        <!-- ===== Bluetooth ZS-040 ===== -->
+        <rect x="780" y="70" width="180" height="110" rx="6" fill="#1f5f8b"/>
+        <text x="870" y="102" text-anchor="middle" class="bt">Bluetooth ZS-040</text>
+        <text x="870" y="120" text-anchor="middle" class="bs">HC-05/06 · logic 3.3V</text>
+        <text x="870" y="140" text-anchor="middle" class="bs">EN: để trống</text>
+        <text x="800" y="172" text-anchor="middle" class="pl">VCC</text>
+        <text x="840" y="172" text-anchor="middle" class="pl">GND</text>
+        <text x="880" y="172" text-anchor="middle" class="pl">TXD</text>
+        <text x="910" y="172" text-anchor="middle" class="pl">RXD</text>
+        <text x="942" y="172" text-anchor="middle" class="pl">STATE</text>
+        <line class="w w5v" x1="800" y1="180" x2="800" y2="250"/>
+        <line class="w wgnd" x1="840" y1="180" x2="840" y2="250"/>
+        <line class="w wuart" x1="880" y1="180" x2="880" y2="247" marker-end="url(#arr)"/>
+        <line class="w wuart" x1="910" y1="250" x2="910" y2="183" marker-end="url(#arr)"/>
+        <line class="w wopt" x1="942" y1="180" x2="942" y2="250"/>
+
+        <!-- ===== NodeMCU-32 ===== -->
+        <rect x="780" y="250" width="180" height="310" rx="8" fill="#24292e"/>
+        <text x="800" y="266" text-anchor="middle" class="pl" font-size="10">5V</text>
+        <text x="840" y="266" text-anchor="middle" class="pl" font-size="10">GND</text>
+        <text x="880" y="266" text-anchor="middle" class="pl" font-size="10">P32</text>
+        <text x="910" y="266" text-anchor="middle" class="pl" font-size="10">P33</text>
+        <text x="942" y="266" text-anchor="middle" class="pl" font-size="10">P34</text>
+        <text x="790" y="304" class="pl">P27 TX1</text>
+        <text x="790" y="344" class="pl">P26 RX1</text>
+        <text x="950" y="364" text-anchor="end" class="pl">P17 TX2</text>
+        <text x="950" y="404" text-anchor="end" class="pl">P16 RX2</text>
+        <text x="870" y="452" text-anchor="middle" class="bt" font-size="17">NodeMCU-32</text>
+        <text x="870" y="470" text-anchor="middle" class="bs">V1.3 · điều khiển · FSM</text>
+        <text x="870" y="506" text-anchor="middle" class="bs">USB ← máy tính</text>
+        <text x="870" y="550" text-anchor="middle" class="pl">GND</text>
+        <line class="w wgnd" x1="870" y1="560" x2="870" y2="880"/><circle class="dgnd" cx="870" cy="880" r="4.5"/>
+
+        <!-- ===== UART NodeMCU ⇄ ESP32-CAM ===== -->
+        <line class="w wuart" x1="960" y1="360" x2="1037" y2="360" marker-end="url(#arr)"/>
+        <line class="w wuart" x1="1040" y1="400" x2="963" y2="400" marker-end="url(#arr)"/>
+        <text x="1000" y="351" text-anchor="middle" class="rl">115200</text>
+
+        <!-- ===== ESP32-CAM ===== -->
+        <rect x="1040" y="250" width="160" height="310" rx="8" fill="#111418"/>
+        <text x="1050" y="364" class="pl">IO13 RX</text>
+        <text x="1050" y="404" class="pl">IO12 TX</text>
+        <text x="1050" y="420" class="warn-t">⚠ chỉ làm TX</text>
+        <text x="1120" y="292" text-anchor="middle" class="bt" font-size="17">ESP32-CAM</text>
+        <text x="1120" y="310" text-anchor="middle" class="bs">AI-Thinker · OV3660</text>
+        <text x="1120" y="470" text-anchor="middle" class="bs">cắm trên đế ESP32-CAM-MB</text>
+        <text x="1120" y="488" text-anchor="middle" class="bs">USB-C · nguồn ≥ 1A</text>
+        <text x="1120" y="506" text-anchor="middle" class="bs">SD chạy 1-bit</text>
+        <text x="1120" y="550" text-anchor="middle" class="pl">GND</text>
+        <line class="w wgnd" x1="1120" y1="560" x2="1120" y2="880"/><circle class="dgnd" cx="1120" cy="880" r="4.5"/>
+      </svg>
+    </div>
+    <p class="hint">Trên điện thoại, kéo ngang để xem hết sơ đồ.</p>
+  </section>
+
+  <section class="tables" aria-label="Bảng chân theo từng board">
+    <div class="tcard">
+      <h3><span class="sw" style="background:#1e4f9c"></span>Arduino UNO</h3>
+      <div class="tscroll"><table>
+        <tr><th>Chân UNO</th><th>Nối tới</th></tr>
+        <tr><td><code>5V</code> / <code>GND</code></td><td>Thanh nguồn +5V / GND trên breadboard</td></tr>
+        <tr><td colspan="2" class="sub">Cảm biến</td></tr>
+        <tr><td><code>D4</code></td><td><span class="dot" style="background:var(--csig)"></span>PIR · OUT</td></tr>
+        <tr><td><code>D5</code></td><td><span class="dot" style="background:var(--csig)"></span>SRF05 · Trig</td></tr>
+        <tr><td><code>D6</code></td><td><span class="dot" style="background:var(--csig)"></span>SRF05 · Echo</td></tr>
+        <tr><td colspan="2" class="sub">LCD 1602A</td></tr>
+        <tr><td><code>D7</code> · <code>D8</code></td><td><span class="dot" style="background:var(--clcd)"></span>RS (chân 4) · E (chân 6)</td></tr>
+        <tr><td><code>D9–D12</code></td><td><span class="dot" style="background:var(--clcd)"></span>D4–D7 (chân 11–14)</td></tr>
+        <tr><td colspan="2" class="sub">Còi &amp; liên kết</td></tr>
+        <tr><td><code>A0</code></td><td><span class="dot" style="background:var(--csig)"></span>R3 1kΩ → B của Q1 (S8050 / C1815)</td></tr>
+        <tr><td><code>D2</code></td><td><span class="dot" style="background:var(--cuart)"></span>← NodeMCU <code>P27</code></td></tr>
+        <tr><td><code>D3</code></td><td><span class="dot" style="background:var(--cuart)"></span>→ R1 1kΩ → X → R2 2kΩ → GND; X → NodeMCU <code>P26</code></td></tr>
+      </table></div>
+    </div>
+
+    <div class="tcard">
+      <h3><span class="sw" style="background:#24292e"></span>NodeMCU-32 V1.3</h3>
+      <div class="tscroll"><table>
+        <tr><th>Chân</th><th>Nối tới</th></tr>
+        <tr><td><code>P27</code> TX1</td><td><span class="dot" style="background:var(--cuart)"></span>→ UNO <code>D2</code></td></tr>
+        <tr><td><code>P26</code> RX1</td><td><span class="dot" style="background:var(--cuart)"></span>← điểm X của cầu chia (≈ 3.3V)</td></tr>
+        <tr><td><code>P17</code> TX2</td><td><span class="dot" style="background:var(--cuart)"></span>→ ESP32-CAM <code>IO13</code></td></tr>
+        <tr><td><code>P16</code> RX2</td><td><span class="dot" style="background:var(--cuart)"></span>← ESP32-CAM <code>IO12</code></td></tr>
+        <tr><td colspan="2" class="sub">Bluetooth ZS-040</td></tr>
+        <tr><td><code>5V</code> · <code>GND</code></td><td>VCC · GND (nguồn 3.6–6V theo chữ in)</td></tr>
+        <tr><td><code>P32</code></td><td><span class="dot" style="background:var(--cuart)"></span>← TXD</td></tr>
+        <tr><td><code>P33</code></td><td><span class="dot" style="background:var(--cuart)"></span>→ RXD (nối thẳng, logic 3.3V)</td></tr>
+        <tr><td><code>P34</code></td><td><span class="dot" style="background:var(--copt)"></span>← STATE (tuỳ chọn)</td></tr>
+        <tr><td><code>GND</code></td><td>GND chung</td></tr>
+      </table></div>
+    </div>
+
+    <div class="tcard">
+      <h3><span class="sw" style="background:#111418"></span>ESP32-CAM + đế MB</h3>
+      <div class="tscroll"><table>
+        <tr><th>Chân</th><th>Nối tới</th></tr>
+        <tr><td><code>IO13</code> RX</td><td><span class="dot" style="background:var(--cuart)"></span>← NodeMCU <code>P17</code></td></tr>
+        <tr><td><code>IO12</code> TX</td><td><span class="dot" style="background:var(--cuart)"></span>→ NodeMCU <code>P16</code>. Chỉ làm ngõ ra</td></tr>
+        <tr><td><code>GND</code></td><td>GND chung</td></tr>
+        <tr><td colspan="2" class="sub">Không dùng</td></tr>
+        <tr><td><code>IO0</code></td><td>Chân vào chế độ nạp code</td></tr>
+        <tr><td><code>IO4</code></td><td>Đèn flash</td></tr>
+        <tr><td><code>IO2/14/15</code></td><td>Thẻ SD (chế độ 1-bit)</td></tr>
+      </table></div>
+      <p class="hint">Hàng chân hai bên đế MB thông thẳng với chân ESP32-CAM. Dò theo chữ in IO12 / IO13 / GND ở mặt dưới ESP32-CAM.</p>
+    </div>
+  </section>
+
+  <section class="cols">
+    <div class="tcard">
+      <h3>Cần mua thêm</h3>
+      <div class="tscroll"><table>
+        <tr><th>Món</th><th>SL</th><th>Vị trí</th></tr>
+        <tr><td>Điện trở 1kΩ</td><td>2</td><td>R1 (cầu chia), R3 (base còi)</td></tr>
+        <tr><td>Điện trở 2kΩ / 2.2kΩ</td><td>1</td><td>R2 (cầu chia)</td></tr>
+        <tr><td>Điện trở 220Ω</td><td>1</td><td>R4 (đèn nền LCD)</td></tr>
+        <tr><td>Transistor S8050 hoặc 2SC1815-GR (TO-92)</td><td>1–2</td><td>Q1 (còi)</td></tr>
+        <tr><td>Thẻ microSD 8–32GB</td><td>1</td><td>ESP32-CAM</td></tr>
+      </table></div>
+      <p class="hint">Đặt mặt phẳng hướng về bạn, chân chúc xuống. S8050 thường xếp chân E–B–C; <b>2SC1815-GR xếp E–C–B</b>. Kiểm bằng đồng hồ thang diode: que đỏ trên Base, que đen sang hai chân còn lại, cả hai lần đều ≈ 0.6–0.7V.</p>
+    </div>
+
+    <div class="tcard">
+      <h3>Kiểm tra trước khi cấp nguồn</h3>
+      <ol>
+        <li>Rút hết USB. Lắp theo thứ tự: GND chung → nguồn 5V → dây tín hiệu.</li>
+        <li>Chưa nối điểm X vào P26. Cấp nguồn riêng UNO, cho D3 lên HIGH, đo X phải ra khoảng 3.2–3.4V.</li>
+        <li>Đo thông mạch GND giữa UNO ↔ NodeMCU ↔ ESP32-CAM.</li>
+        <li>Soát lại: không dây 5V nào chạm chân tín hiệu của NodeMCU hay ESP32-CAM.</li>
+        <li>Cấp nguồn từng board, xem log Serial. Chờ PIR ổn định khoảng 1 phút, rồi vặn VR1 tới khi LCD hiện rõ chữ.</li>
+      </ol>
+    </div>
+  </section>
+
+  <section style="display:grid;gap:14px" aria-label="Chân transistor Q1 và kiểm tra còi">
+    <h2>Q1: chân S8050 và C1815</h2>
+    <p class="lede" style="margin:0">Nhìn mặt phẳng có chữ, chân chúc xuống. Hai loại đổi vai chân giữa và chân phải: cắm C1815 vào đúng lỗ của S8050 thì B và C bị đảo, còi không kêu theo lệnh.</p>
+    <div class="to92">
+      <div class="tcard">
+        <div class="tag">S8050 · E – B – C</div>
+        <svg viewBox="0 0 260 150" role="img" aria-label="S8050: trái E, giữa B, phải C">
+          <path d="M70 20 h120 v50 a60 18 0 0 1 -120 0 z" fill="var(--card)" stroke="var(--fg)" stroke-width="2"/>
+          <text x="130" y="52" text-anchor="middle" style="fill:var(--fg)">S8050</text>
+          <line x1="95" y1="86" x2="95" y2="120" stroke="var(--cgnd)" stroke-width="4"/>
+          <line x1="130" y1="88" x2="130" y2="120" stroke="var(--c5v)" stroke-width="4"/>
+          <line x1="165" y1="86" x2="165" y2="120" stroke="var(--csig)" stroke-width="4"/>
+          <text class="pinE" x="95" y="142" text-anchor="middle">E</text>
+          <text class="pinB" x="130" y="142" text-anchor="middle">B</text>
+          <text class="pinC" x="165" y="142" text-anchor="middle">C</text>
+        </svg>
+        <div class="tscroll"><table>
+          <tr><td><code>E</code> trái</td><td>GND</td></tr>
+          <tr><td><code>B</code> giữa</td><td>R3 1kΩ → UNO <code>A0</code></td></tr>
+          <tr><td><code>C</code> phải</td><td>dây đen còi</td></tr>
+        </table></div>
+      </div>
+      <div class="tcard">
+        <div class="tag">2SC1815 · E – C – B</div>
+        <svg viewBox="0 0 260 150" role="img" aria-label="C1815: trái E, giữa C, phải B">
+          <path d="M70 20 h120 v50 a60 18 0 0 1 -120 0 z" fill="var(--card)" stroke="var(--fg)" stroke-width="2"/>
+          <text x="130" y="52" text-anchor="middle" style="fill:var(--fg)">C1815</text>
+          <line x1="95" y1="86" x2="95" y2="120" stroke="var(--cgnd)" stroke-width="4"/>
+          <line x1="130" y1="88" x2="130" y2="120" stroke="var(--csig)" stroke-width="4"/>
+          <line x1="165" y1="86" x2="165" y2="120" stroke="var(--c5v)" stroke-width="4"/>
+          <text class="pinE" x="95" y="142" text-anchor="middle">E</text>
+          <text class="pinC" x="130" y="142" text-anchor="middle">C</text>
+          <text class="pinB" x="165" y="142" text-anchor="middle">B</text>
+        </svg>
+        <div class="tscroll"><table>
+          <tr><td><code>E</code> trái</td><td>GND</td></tr>
+          <tr><td><code>C</code> giữa</td><td>dây đen còi</td></tr>
+          <tr><td><code>B</code> phải</td><td>R3 1kΩ → UNO <code>A0</code></td></tr>
+        </table></div>
+      </div>
+      <div class="tcard">
+        <h3>Còi không kêu / kêu sai</h3>
+        <ol>
+          <li><b>Kêu đều liên tục</b> là lỗi phần cứng (Q1 chập C–E, sai chân, còi nối thẳng nguồn). Firmware chỉ cho kêu theo nhịp 150ms.</li>
+          <li>Nối thẳng dây đỏ còi vào 5V, dây đen vào GND. Không kêu thì còi hoặc dây còi hỏng.</li>
+          <li>Q1 tháo khỏi mạch, đo thang diode: B→E và B→C ≈ 0.6–0.7V; đảo que và C↔E không thông.</li>
+          <li>VOM thang DC ở <code>A0</code>–GND khi phát lệnh còi: khoảng 2–2.5V khi bật, 0V khi tắt. Không đổi thì chân A0 hỏng.</li>
+          <li>UNO rớt khỏi USB khi cắm mạch còi: nghi chập 5V–GND quanh Q1, rút mạch còi ra trước.</li>
+        </ol>
+      </div>
+    </div>
+  </section>
+
+  <footer class="src">
+    <p>Bản chữ đầy đủ: <code>docs/WIRING.md</code> trong repo <code>wangngo/esp32-security-cam</code>. Thông số đối chiếu với:</p>
+    <ul>
+      <li>Pin camera ESP32-CAM: Espressif arduino-esp32, <code>camera_pins.h</code> (AI_THINKER)</li>
+      <li>GPIO12 / MTDI strapping: Espressif ESP-IDF, "SD Pull-up Requirements"</li>
+      <li>ATmega328P: ngưỡng HIGH = 0.6·VCC (3.0V ở 5V), datasheet Microchip</li>
+      <li>HC-SR501, ZS-040, LCD 1602A: chữ in trên chính board của bạn</li>
+    </ul>
+  </footer>
+</div>

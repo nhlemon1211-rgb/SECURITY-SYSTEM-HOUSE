@@ -1,0 +1,313 @@
+/* The dashboard's own tokens, from firmware/cam/src/dashboard.h */
+.ec {
+  --bg: #10140f;
+  --panel: #1a2019;
+  --line: #2e362c;
+  --ink: #e6eadf;
+  --dim: #8d9786;
+  --ok: #7fc66a;
+  --bad: #ef5b4c;
+}
+
+.ec .ss-stage {
+  background: #0a0d09;
+}
+
+.ec .ec-win {
+  position: absolute;
+  top: 32px;
+  left: 32px;
+  width: 1180px;
+  --ss-surface: var(--bg);
+  --ss-canvas: var(--bg);
+  --ss-chrome: var(--panel);
+  --ss-line: var(--line);
+  --ss-line-faint: var(--line);
+  --ss-text: var(--dim);
+  --ss-text-faint: var(--dim);
+  --ss-text-strong: var(--ink);
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+.ec-page {
+  min-height: 720px;
+  padding-right: 396px;
+  background: var(--bg);
+  color: var(--ink);
+  font: 13px/1.45 ui-monospace, Menlo, Consolas, monospace;
+}
+
+.ec-top {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+  margin-right: -396px;
+}
+
+.ec-h1 {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.ec-mode {
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  font-weight: 700;
+  transition: background-color 0.25s ease, border-color 0.25s ease, color 0.25s ease;
+}
+
+.ec-mode[data-on] {
+  border-color: var(--bad);
+  background: var(--bad);
+  color: #160504;
+}
+
+.ec-clock {
+  margin-left: auto;
+  padding-right: 396px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.ec-main {
+  display: grid;
+  grid-template-columns: minmax(0, 3.6fr) minmax(0, 2fr);
+  gap: 16px;
+  padding: 16px;
+}
+
+.ec-video {
+  position: relative;
+  aspect-ratio: 4 / 3;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: #000;
+}
+
+.ec-video img {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.ec-video img + img {
+  opacity: 0;
+  transition: opacity 0.6s ease;
+}
+
+.ec-video img[data-on] {
+  opacity: 1;
+}
+
+.ec-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1px;
+  margin-top: 12px;
+  border: 1px solid var(--line);
+  background: var(--line);
+}
+
+.ec-cell {
+  padding: 8px 10px;
+  background: var(--panel);
+}
+
+.ec-cell small {
+  display: block;
+  overflow: hidden;
+  color: var(--dim);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ec-cell b {
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: color 0.2s ease;
+}
+
+.ec-cell b[data-tone='ok'] { color: var(--ok); }
+.ec-cell b[data-tone='bad'] { color: var(--bad); }
+
+.ec-links {
+  margin: 12px 0 0;
+  color: var(--dim);
+  font-size: 12px;
+}
+
+.ec-links u,
+.ec-ev u {
+  color: var(--ink);
+}
+
+.ec-h2 {
+  margin-bottom: 8px;
+  color: var(--dim);
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.ec-feed {
+  border-top: 1px solid var(--line);
+}
+
+.ec-ev {
+  display: grid;
+  grid-template-columns: 4px minmax(0, 1fr) 24px;
+  gap: 10px;
+  padding: 8px 8px 8px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  will-change: transform;
+}
+
+.ec-ev i { background: var(--dim); }
+.ec-ev[data-kind='sys'] i { background: #e8b23a; }
+.ec-ev[data-kind='alert'] i { background: var(--bad); }
+.ec-ev[data-kind='alert'] span { color: var(--bad); font-weight: 700; }
+
+.ec-ev time {
+  display: block;
+  color: var(--dim);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ec-ev em { display: block; }
+
+/* The phone straddles the dashboard's right edge, over its margin only */
+.ec .ec-phone {
+  top: 32px;
+  left: 840px;
+}
+
+.ec .ss-stage[data-layout='compact'] {
+  background: #0a0d09;
+}
+
+.ec .ss-stage[data-layout='compact'] .ec-phone {
+  top: 16px;
+  left: 16px;
+}
+
+.ec .tg-compose {
+  gap: 8px;
+}
+
+.ec .ec-media .tg-photo__img {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+}
+
+.ec .ec-caption {
+  display: block;
+  padding: 6px 9px 4px;
+}
+
+.ec .ec-file {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 2px;
+}
+
+.ec .ec-doc .ec-caption {
+  padding: 4px 0 0;
+}
+
+.ec .ec-file__icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--tg-blue);
+  color: #fff;
+}
+
+.ec .ec-file__who {
+  display: grid;
+  min-width: 0;
+  gap: 1px;
+  line-height: 18px;
+}
+
+.ec .ec-file__who b {
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ec .ec-file__who small {
+  color: var(--tg-in-meta);
+  font-size: 12px;
+}
+
+.ec .ss-stage[data-layout='compact'] .tg-meta {
+  font-size: 13px;
+}
+
+.ec-status {
+  position: absolute;
+  top: 112px;
+  right: 30px;
+  left: 30px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 12px 6px 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  font: 12px/1.35 ui-monospace, Menlo, Consolas, monospace;
+}
+
+.ec-status b {
+  font-weight: 600;
+  white-space: nowrap;
+  transition: color 0.2s ease;
+}
+
+.ec-status b[data-tone='ok'] { color: var(--ok); }
+.ec-status b[data-tone='bad'] { color: var(--bad); }
+
+.ec .ec-date {
+  transition: opacity 0.25s ease;
+}
+
+.ec .ec-date[data-off] {
+  opacity: 0;
+}
+
+/* The time sits on its own line's end when the caption fills the last line */
+.ec .ec-doc .tg-meta {
+  float: right;
+  top: 6px;
+}
+
+.ec .ss-stage[data-layout='compact'] .tg-status,
+.ec .ss-stage[data-layout='compact'] .ec-file__who small {
+  font-size: 14px;
+}
+
+/* Tên bot dài ("ESP32 Security Cam") phải nằm trên một dòng như Telegram thật */
+.tg-phone.ec-phone .tg-name { white-space: nowrap; }

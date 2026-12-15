@@ -1,0 +1,15 @@
+/* One dark look, the project's own dashboard: green-black ground, square edges, monospace */
+:root { --pg-bg:#0a0d09; --pg-line:#2e362c; --pg-ink:#e6eadf; --pg-dim:#8d9786; --pg-warn:#e8b23a; color-scheme:dark }
+body { background:var(--pg-bg); color:var(--pg-ink); font:14px/1.5 ui-monospace,Menlo,Consolas,monospace; padding-left:max(16px,env(safe-area-inset-left,0px)); padding-right:max(16px,env(safe-area-inset-right,0px)); padding-block:24px }
+#root { display:grid; gap:12px; max-width:1172px; margin:0 auto; min-width:0 }
+.pg-head { display:flex; flex-wrap:wrap; gap:12px 24px; align-items:flex-start; justify-content:space-between }
+.pg-head>div { flex:1 1 280px; min-width:0 }
+.pg-head h1 { margin:0; font-size:20px; font-weight:700; letter-spacing:.02em; text-wrap:balance }
+.pg-head p { margin:4px 0 0; color:var(--pg-dim); max-width:65ch }
+#replay { font:inherit; font-weight:600; color:var(--pg-ink); background:transparent; border:1px solid var(--pg-dim); padding:6px 14px; cursor:pointer }
+#replay:hover { background:var(--pg-line) }
+#replay:focus-visible { outline:2px solid var(--pg-ink); outline-offset:2px }
+.pg-note { margin:0; padding:8px 12px; border:1px solid var(--pg-warn); color:var(--pg-ink) }
+.pg-note b { color:var(--pg-warn); margin-right:8px; text-transform:uppercase; letter-spacing:.06em }
+.pg-stage { min-width:0 }
+.pg-foot { color:var(--pg-dim); font-size:12px }

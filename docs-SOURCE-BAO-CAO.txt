@@ -1,0 +1,1707 @@
+// =====================================================================
+// FILE 1: include/config.h (Tham số chung cho ESP32-CAM; vài hằng số cũ của bản Telegram/S3 không còn dùng)
+// Đường dẫn trong repo: include/config.h
+// =====================================================================
+// Tham số chỉnh được.
+#pragma once
+
+#define TZ_INFO           "ICT-7"          // UTC+7
+#define NTP1              "pool.ntp.org"
+#define NTP2              "time.google.com"
+
+#define ALERT_COOLDOWN_MS 60000            // 1 cảnh báo / phút
+#define SIREN_DURATION_MS 30000            // còi tự tắt sau 30s
+#define REED_DEBOUNCE_MS  50
+
+#define CLIP_SECONDS      10
+#define CLIP_FRAME_MS     100              // ~10 fps
+#define CLIP_BUF_BYTES    (3 * 1024 * 1024)  // PSRAM; ESP32-CAM chỉ có 4093KB nên 4MB thì ps_malloc luôn lỗi
+
+#define HISTORY_WEB_LINES 100
+#define TG_POLL_MS        1500
+
+#define NODE_TIMEOUT_MS   5000             // không nghe NodeMCU quá lâu → báo mất liên lạc
+#define NOTIFY_MIN_MS     60000            // mỗi loại thông báo thường tối đa 1 tin/phút
+#define ACTIVITY_ITEMS    50               // số sự kiện giữ trong RAM cho dashboard
+
+
+// =====================================================================
+// FILE 2: include/pir_filter.h (Bộ lọc nhiễu cảm biến PIR, dùng cho Arduino UNO)
+// Đường dẫn trong repo: include/pir_filter.h
+// =====================================================================
+// Chống dội PIR: mức chỉ đổi khi tín hiệu giữ nguyên stableMs; 2 lần báo cách nhau tối thiểu minGapMs.
+// Header riêng, không dùng std, để UNO (AVR) và test native cùng include.
+#pragma once
+#include <stdint.h>
+
+class PirFilter {
+ public:
+  PirFilter(uint32_t stableMs, uint32_t minGapMs) : stableMs_(stableMs), minGapMs_(minGapMs) {}
+
+  // Trả true đúng 1 lần cho mỗi cạnh lên được chấp nhận.
+  bool update(bool raw, uint32_t now) {
+    if (raw != raw_ || !seen_) {
+      raw_ = raw;
+      changedAt_ = now;
+      seen_ = true;
+    }
+    if (raw_ == level_ || now - changedAt_ < stableMs_) return false;
+    level_ = raw_;
+    if (!level_ || (fired_ && now - lastFire_ < minGapMs_)) return false;
+    fired_ = true;
+    lastFire_ = now;
+    return true;
+  }
+
+  bool level() const { return level_; }
+
+ private:
+  uint32_t stableMs_, minGapMs_;
+  uint32_t changedAt_ = 0, lastFire_ = 0;
+  bool raw_ = false, level_ = false, seen_ = false, fired_ = false;
+};
+
+
+// =====================================================================
+// FILE 3: lib/core/core.h (Thư viện logic dùng chung: báo động, ra/vào, giao thức UART — phần khai báo)
+// Đường dẫn trong repo: lib/core/src/core.h
+// =====================================================================
+// Logic thuần (không phụ thuộc Arduino) — test được bằng `pio test -e native`.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <map>
+#include <string>
+#include <vector>
+
+enum class EventType : uint8_t { MOTION, NEAR, DOOR_OPEN, DOOR_CLOSE, ARMED, DISARMED, SIREN_ON, SIREN_OFF };
+
+const char* eventName(EventType t);
+
+// Việc cần làm sau một sự kiện.
+struct Action {
+  bool log;    // ghi vào events.csv
+  bool photo;  // chụp + lưu ảnh kèm dòng log
+  bool alert;  // gửi Telegram ảnh + clip
+  bool siren;  // bật còi
+};
+
+// FSM arm/disarm + cooldown chống spam cảnh báo.
+class EventManager {
+ public:
+  explicit EventManager(uint32_t cooldownMs) : cooldownMs_(cooldownMs) {}
+  void setArmed(bool on) {
+    if (on && !armed_) alerted_ = false;
+    armed_ = on;
+  }
+  bool armed() const { return armed_; }
+  Action onEvent(EventType t, uint32_t nowMs);
+
+ private:
+  uint32_t cooldownMs_;
+  bool armed_ = false;
+  bool alerted_ = false;
+  uint32_t lastAlertMs_ = 0;
+};
+
+// Còi tự tắt sau một khoảng (an toàn với tràn millis()).
+class SirenTimer {
+ public:
+  void start(uint32_t nowMs, uint32_t durationMs) { on_ = true; startMs_ = nowMs; durMs_ = durationMs; }
+  void stop() { on_ = false; }
+  bool active(uint32_t nowMs);
+
+ private:
+  bool on_ = false;
+  uint32_t startMs_ = 0, durMs_ = 0;
+};
+
+// Hướng ra/vào suy từ THỨ TỰ 2 cảm biến trong một cửa sổ thời gian (DECISIONS 2026-10-30):
+//   SRF05 (khung cửa) trước rồi PIR (nhìn vào phòng)  → VÀO (ENTER)
+//   PIR trước rồi SRF05                                → RA   (EXIT)
+// Một lần qua cửa = tối đa một sự kiện hướng (reset sau khi phát). Không ghép được → NONE.
+// Có thể sai khi trong nhà đang có người đi lại; ảnh kèm mỗi sự kiện để đối chiếu.
+enum class Direction : uint8_t { NONE, ENTER, EXIT };
+const char* directionName(Direction d);
+
+// Sau khi phát một hướng, "trơ" (refractory) trong windowMs để nuốt rung dư của 2 cảm biến
+// khi người vừa qua — tránh đọc nhầm thành lượt ngược. (Người thứ 2 đi liền trong windowMs sẽ bị bỏ.)
+class DirectionDetector {
+ public:
+  explicit DirectionDetector(uint32_t windowMs) : windowMs_(windowMs) {}
+  Direction onSrf05(uint32_t nowMs) { return feed(true, nowMs); }   // khoảng cách khung cửa
+  Direction onPir(uint32_t nowMs) { return feed(false, nowMs); }    // PIR trong phòng
+  void reset() { pending_ = Pending::None; inRefractory_ = false; }
+
+ private:
+  enum class Pending : uint8_t { None, Srf05, Pir };
+  Direction feed(bool isSrf05, uint32_t nowMs);
+  uint32_t windowMs_;
+  Pending pending_ = Pending::None;
+  uint32_t pendingMs_ = 0;
+  bool inRefractory_ = false;
+  uint32_t emitMs_ = 0;
+};
+
+// "2026-10-29 14:03:12,DOOR_OPEN,ARMED,/img/1761721392.jpg"
+std::string formatLogLine(const char* timestamp, EventType t, bool armed, const char* photoPath);
+
+// Giữ N dòng cuối của một luồng (đọc events.csv để trả /history).
+class TailLines {
+ public:
+  explicit TailLines(size_t n) : n_(n) {}
+  void push(const std::string& line);
+  std::vector<std::string> lines() const;  // cũ → mới
+
+ private:
+  size_t n_;
+  size_t next_ = 0;
+  std::vector<std::string> buf_;
+};
+
+// Theo dõi heartbeat của một đường UART. Chưa từng thấy tín hiệu sau timeout cũng tính là mất.
+class LinkWatch {
+ public:
+  enum class Change : uint8_t { NONE, LOST, RESTORED };
+  explicit LinkWatch(uint32_t timeoutMs) : timeoutMs_(timeoutMs) {}
+  void seen(uint32_t nowMs) { lastMs_ = nowMs; pending_ = true; }
+  Change poll(uint32_t nowMs);  // chỉ trả khác NONE đúng lần trạng thái đổi
+  bool up() const { return up_; }
+
+ private:
+  uint32_t timeoutMs_;
+  uint32_t lastMs_ = 0;
+  bool pending_ = false, up_ = false, ever_ = false, reportedNever_ = false;
+};
+
+// Giới hạn tần suất thông báo theo từng tên sự kiện (an toàn với tràn millis()).
+class EventThrottle {
+ public:
+  explicit EventThrottle(uint32_t minMs) : minMs_(minMs) {}
+  bool allow(const char* name, uint32_t nowMs);
+
+ private:
+  uint32_t minMs_;
+  std::map<std::string, uint32_t> last_;
+};
+
+// Vòng đệm sự kiện gần nhất cho dashboard; toJson() trả mới → cũ.
+class ActivityLog {
+ public:
+  explicit ActivityLog(size_t cap) : cap_(cap) {}
+  void push(const char* time, const char* event, const char* kind, const char* photo);
+  std::string toJson() const;
+
+ private:
+  struct Item { uint32_t seq; std::string time, event, kind, photo; };
+  size_t cap_;
+  uint32_t seq_ = 0;
+  std::vector<Item> items_;  // cũ → mới
+};
+
+// Trạng thái Node gửi cho CAM mỗi giây: "ST:<armed>,<siren>,<unoOk>,<pir>,<cm>" (cm = -1: không đo được).
+struct SensorState {
+  bool armed = false, siren = false, unoOk = false, pir = false;
+  int cm = -1;
+};
+bool parseStatusLine(const char* line, SensorState& out);            // sai định dạng → false, không đổi out
+bool parseSensorLine(const char* line, bool& pir, int& cm);          // "S:<pir>,<cm>" từ UNO
+const char* eventLabel(const char* event);                           // tên sự kiện → câu tiếng Việt
+
+// Số byte đầu của s[0..len) gửi được trong 1 gói ≤max byte mà không cắt đôi ký tự UTF-8 (BLE gói 20B).
+// Ký tự dài hơn max thì cắt cứng max byte để không treo.
+size_t utf8ChunkLen(const char* s, size_t len, size_t max);
+
+// Giờ người dùng đặt qua BLE ("YYYY-MM-DD HH:MM[:SS]", giờ địa phương), vì CAM không còn WiFi/NTP.
+struct ClockTime { int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0; };
+bool parseClockTime(const char* s, ClockTime& out);                  // sai định dạng/ngoài khoảng → false, không đổi out
+
+// Đóng gói các frame JPEG thành file AVI (MJPEG) trong một buffer có sẵn (PSRAM).
+class AviBuilder {
+ public:
+  AviBuilder(uint8_t* buf, size_t cap, uint16_t width, uint16_t height);
+  bool addFrame(const uint8_t* jpg, size_t len);  // false nếu hết chỗ
+  size_t finish(uint32_t durationMs);             // trả kích thước file AVI
+  uint32_t frames() const { return (uint32_t)sizes_.size(); }
+  static const size_t kHeaderSize = 224;          // RIFF + hdrl + LIST movi
+
+ private:
+  void put32(size_t off, uint32_t v);
+  void put16(size_t off, uint16_t v);
+  void putFourcc(size_t off, const char* cc);
+
+  uint8_t* buf_;
+  size_t cap_, pos_;
+  uint16_t w_, h_;
+  uint32_t maxFrame_ = 0;
+  std::vector<uint32_t> offsets_, sizes_;
+};
+
+
+// =====================================================================
+// FILE 4: lib/core/core.cpp (Thư viện logic dùng chung — phần cài đặt, có kiểm thử tự động)
+// Đường dẫn trong repo: lib/core/src/core.cpp
+// =====================================================================
+#include "core.h"
+
+#include <stdio.h>
+#include <string.h>
+
+const char* eventName(EventType t) {
+  switch (t) {
+    case EventType::MOTION: return "MOTION";
+    case EventType::NEAR: return "NEAR";
+    case EventType::DOOR_OPEN: return "DOOR_OPEN";
+    case EventType::DOOR_CLOSE: return "DOOR_CLOSE";
+    case EventType::ARMED: return "ARMED";
+    case EventType::DISARMED: return "DISARMED";
+    case EventType::SIREN_ON: return "SIREN_ON";
+    case EventType::SIREN_OFF: return "SIREN_OFF";
+  }
+  return "?";
+}
+
+Action EventManager::onEvent(EventType t, uint32_t nowMs) {
+  Action a{false, false, false, false};
+  switch (t) {
+    case EventType::ARMED:
+      armed_ = true;
+      alerted_ = false;
+      a.log = true;
+      return a;
+    case EventType::DISARMED:
+      armed_ = false;
+      a.log = true;
+      return a;
+    case EventType::SIREN_ON:
+    case EventType::SIREN_OFF:
+      a.log = true;
+      return a;
+    case EventType::DOOR_OPEN:
+    case EventType::DOOR_CLOSE:
+      a.log = true;  // lịch sử ra/vào ghi bất kể arm
+      a.photo = true;
+      break;
+    case EventType::MOTION:
+    case EventType::NEAR:
+      if (!armed_) return a;  // disarmed: chuyển động trong nhà là bình thường
+      a.log = true;
+      break;
+  }
+  bool intrusion = armed_ && (t == EventType::MOTION || t == EventType::NEAR || t == EventType::DOOR_OPEN);
+  if (intrusion && (!alerted_ || (uint32_t)(nowMs - lastAlertMs_) >= cooldownMs_)) {
+    a.alert = a.siren = true;
+    alerted_ = true;
+    lastAlertMs_ = nowMs;
+  }
+  return a;
+}
+
+bool SirenTimer::active(uint32_t nowMs) {
+  if (on_ && (uint32_t)(nowMs - startMs_) >= durMs_) on_ = false;
+  return on_;
+}
+
+const char* directionName(Direction d) {
+  switch (d) {
+    case Direction::ENTER: return "ENTER";
+    case Direction::EXIT: return "EXIT";
+    case Direction::NONE: return "NONE";
+  }
+  return "?";
+}
+
+Direction DirectionDetector::feed(bool isSrf05, uint32_t nowMs) {
+  // Trong thời gian trơ: nuốt rung dư của cùng lượt vừa phát.
+  if (inRefractory_) {
+    if ((uint32_t)(nowMs - emitMs_) <= windowMs_) return Direction::NONE;
+    inRefractory_ = false;  // hết trơ → coi như tín hiệu mới
+  }
+  Pending other = isSrf05 ? Pending::Pir : Pending::Srf05;
+  // Cảm biến KIA đã báo trước, và lần này trong cửa sổ → thành một lượt.
+  if (pending_ == other && (uint32_t)(nowMs - pendingMs_) <= windowMs_) {
+    pending_ = Pending::None;
+    inRefractory_ = true;
+    emitMs_ = nowMs;
+    // SRF05 trước→PIR = VÀO; PIR trước→SRF05 = RA.
+    return isSrf05 ? Direction::EXIT : Direction::ENTER;
+  }
+  pending_ = isSrf05 ? Pending::Srf05 : Pending::Pir;
+  pendingMs_ = nowMs;
+  return Direction::NONE;
+}
+
+std::string formatLogLine(const char* timestamp, EventType t, bool armed, const char* photoPath) {
+  std::string s(timestamp);
+  s += ',';
+  s += eventName(t);
+  s += armed ? ",ARMED," : ",DISARMED,";
+  if (photoPath) s += photoPath;
+  return s;
+}
+
+void TailLines::push(const std::string& line) {
+  if (n_ == 0) return;
+  if (buf_.size() < n_) {
+    buf_.push_back(line);
+  } else {
+    buf_[next_] = line;
+    next_ = (next_ + 1) % n_;
+  }
+}
+
+std::vector<std::string> TailLines::lines() const {
+  std::vector<std::string> out;
+  for (size_t i = 0; i < buf_.size(); i++) out.push_back(buf_[(next_ + i) % buf_.size()]);
+  return out;
+}
+
+// ---- AVI (RIFF) MJPEG -------------------------------------------------------
+// Bố cục cố định: RIFF(12) LIST hdrl(8+192: avih 64, LIST strl 124) LIST movi(12) = 224 byte.
+
+AviBuilder::AviBuilder(uint8_t* buf, size_t cap, uint16_t width, uint16_t height)
+    : buf_(buf), cap_(cap), pos_(kHeaderSize), w_(width), h_(height) {}
+
+void AviBuilder::put32(size_t off, uint32_t v) {
+  buf_[off] = v;
+  buf_[off + 1] = v >> 8;
+  buf_[off + 2] = v >> 16;
+  buf_[off + 3] = v >> 24;
+}
+
+void AviBuilder::put16(size_t off, uint16_t v) {
+  buf_[off] = v;
+  buf_[off + 1] = v >> 8;
+}
+
+void AviBuilder::putFourcc(size_t off, const char* cc) { memcpy(buf_ + off, cc, 4); }
+
+bool AviBuilder::addFrame(const uint8_t* jpg, size_t len) {
+  size_t padded = len + (len & 1);
+  size_t idxNeed = 8 + 16 * (sizes_.size() + 1);
+  if (pos_ + 8 + padded + idxNeed > cap_) return false;
+  putFourcc(pos_, "00dc");
+  put32(pos_ + 4, len);
+  memcpy(buf_ + pos_ + 8, jpg, len);
+  if (len & 1) buf_[pos_ + 8 + len] = 0;
+  offsets_.push_back(pos_ - (kHeaderSize - 4));  // tính từ fourcc 'movi'
+  sizes_.push_back(len);
+  if (len > maxFrame_) maxFrame_ = len;
+  pos_ += 8 + padded;
+  return true;
+}
+
+size_t AviBuilder::finish(uint32_t durationMs) {
+  uint32_t n = frames();
+  uint32_t usPerFrame = n ? (uint32_t)((uint64_t)durationMs * 1000 / n) : 100000;
+  size_t moviEnd = pos_;
+
+  putFourcc(pos_, "idx1");
+  put32(pos_ + 4, 16 * n);
+  pos_ += 8;
+  for (uint32_t i = 0; i < n; i++) {
+    putFourcc(pos_, "00dc");
+    put32(pos_ + 4, 0x10);  // AVIIF_KEYFRAME
+    put32(pos_ + 8, offsets_[i]);
+    put32(pos_ + 12, sizes_[i]);
+    pos_ += 16;
+  }
+
+  memset(buf_, 0, kHeaderSize);
+  putFourcc(0, "RIFF");
+  put32(4, pos_ - 8);
+  putFourcc(8, "AVI ");
+  putFourcc(12, "LIST");
+  put32(16, 192);
+  putFourcc(20, "hdrl");
+
+  putFourcc(24, "avih");
+  put32(28, 56);
+  put32(32, usPerFrame);
+  put32(36, usPerFrame ? (uint32_t)((uint64_t)maxFrame_ * 1000000 / usPerFrame) : 0);
+  put32(44, 0x10);  // AVIF_HASINDEX
+  put32(48, n);
+  put32(56, 1);     // 1 stream
+  put32(60, maxFrame_);
+  put32(64, w_);
+  put32(68, h_);
+
+  putFourcc(88, "LIST");
+  put32(92, 116);
+  putFourcc(96, "strl");
+  putFourcc(100, "strh");
+  put32(104, 56);
+  putFourcc(108, "vids");
+  putFourcc(112, "MJPG");
+  put32(128, usPerFrame);  // dwScale
+  put32(132, 1000000);     // dwRate → fps = rate/scale
+  put32(140, n);
+  put32(144, maxFrame_);
+  put32(148, 0xFFFFFFFF);  // dwQuality mặc định
+  put16(160, w_);          // rcFrame right/bottom
+  put16(162, h_);
+
+  putFourcc(164, "strf");
+  put32(168, 40);
+  put32(172, 40);
+  put32(176, w_);
+  put32(180, h_);
+  put16(184, 1);
+  put16(186, 24);
+  putFourcc(188, "MJPG");
+  put32(192, (uint32_t)w_ * h_ * 3);
+
+  putFourcc(212, "LIST");
+  put32(216, moviEnd - 220);
+  putFourcc(220, "movi");
+  return pos_;
+}
+
+LinkWatch::Change LinkWatch::poll(uint32_t nowMs) {
+  if (pending_) {
+    pending_ = false;
+    ever_ = true;
+    if (!up_) {
+      up_ = true;
+      return Change::RESTORED;
+    }
+    return Change::NONE;
+  }
+  if (up_ && (uint32_t)(nowMs - lastMs_) >= timeoutMs_) {
+    up_ = false;
+    return Change::LOST;
+  }
+  if (!ever_ && !reportedNever_ && nowMs >= timeoutMs_) {
+    reportedNever_ = true;
+    return Change::LOST;
+  }
+  return Change::NONE;
+}
+
+bool EventThrottle::allow(const char* name, uint32_t nowMs) {
+  auto it = last_.find(name);
+  if (it != last_.end() && (uint32_t)(nowMs - it->second) < minMs_) return false;
+  last_[name] = nowMs;
+  return true;
+}
+
+void ActivityLog::push(const char* time, const char* event, const char* kind, const char* photo) {
+  if (items_.size() == cap_) items_.erase(items_.begin());
+  items_.push_back({++seq_, time, event, kind, photo});
+}
+
+static void jsonString(std::string& out, const std::string& s) {
+  out += '"';
+  for (unsigned char c : s) {
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += (char)c;
+    } else if (c < 0x20) {
+      char u[7];
+      snprintf(u, sizeof u, "\\u%04x", c);
+      out += u;
+    } else {
+      out += (char)c;
+    }
+  }
+  out += '"';
+}
+
+std::string ActivityLog::toJson() const {
+  std::string o = "[";
+  for (size_t i = items_.size(); i-- > 0;) {
+    const Item& it = items_[i];
+    if (i + 1 != items_.size()) o += ',';
+    o += "{\"seq\":" + std::to_string(it.seq) + ",\"t\":";
+    jsonString(o, it.time);
+    o += ",\"ev\":";
+    jsonString(o, it.event);
+    o += ",\"kind\":";
+    jsonString(o, it.kind);
+    o += ",\"photo\":";
+    jsonString(o, it.photo);
+    o += '}';
+  }
+  return o + "]";
+}
+
+static bool isBit(int v) { return v == 0 || v == 1; }
+
+bool parseStatusLine(const char* line, SensorState& out) {
+  int a, s, u, p, cm, end = 0;
+  if (sscanf(line, "ST:%d,%d,%d,%d,%d%n", &a, &s, &u, &p, &cm, &end) != 5 || line[end] != 0) return false;
+  if (!isBit(a) || !isBit(s) || !isBit(u) || !isBit(p)) return false;
+  out.armed = a;
+  out.siren = s;
+  out.unoOk = u;
+  out.pir = p;
+  out.cm = cm;
+  return true;
+}
+
+bool parseSensorLine(const char* line, bool& pir, int& cm) {
+  int p, c, end = 0;
+  if (sscanf(line, "S:%d,%d%n", &p, &c, &end) != 2 || line[end] != 0 || !isBit(p)) return false;
+  pir = p;
+  cm = c;
+  return true;
+}
+
+const char* eventLabel(const char* event) {
+  if (!strcmp(event, "MOTION")) return "Phát hiện chuyển động (PIR)";
+  if (!strcmp(event, "NEAR")) return "Có người lại gần (siêu âm)";
+  if (!strcmp(event, "ENTER")) return "Có người đi vào";
+  if (!strcmp(event, "EXIT")) return "Có người đi ra";
+  if (!strcmp(event, "ARMED")) return "Đã BẬT báo động";
+  if (!strcmp(event, "DISARMED")) return "Đã TẮT báo động";
+  if (!strcmp(event, "SIREN_ON")) return "Còi đang hú";
+  if (!strcmp(event, "SIREN_OFF")) return "Còi đã tắt";
+  if (!strcmp(event, "UNO_LOST")) return "Mất liên lạc cảm biến (UNO)";
+  if (!strcmp(event, "UNO_OK")) return "Cảm biến (UNO) đã kết nối";
+  if (!strcmp(event, "NODE_LOST")) return "Mất liên lạc NodeMCU";
+  if (!strcmp(event, "NODE_OK")) return "NodeMCU đã kết nối";
+  if (!strcmp(event, "CAM_LOST")) return "Mất liên lạc ESP32-CAM";
+  if (!strcmp(event, "CAM_OK")) return "ESP32-CAM đã kết nối";
+  return event;
+}
+
+bool parseClockTime(const char* s, ClockTime& out) {
+  if (!s) return false;
+  ClockTime t;
+  int n = 0;
+  int got = sscanf(s, "%d-%d-%d %d:%d%n:%d%n", &t.year, &t.month, &t.day, &t.hour, &t.minute, &n, &t.second, &n);
+  if (got < 5 || s[n] != 0) return false;
+  if (got == 5) t.second = 0;
+  static const int mdays[] = {31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (t.year < 2024 || t.year > 2099 || t.month < 1 || t.month > 12) return false;
+  if (t.day < 1 || t.day > mdays[t.month - 1]) return false;
+  if (t.hour < 0 || t.hour > 23 || t.minute < 0 || t.minute > 59 || t.second < 0 || t.second > 59) return false;
+  out = t;
+  return true;
+}
+
+size_t utf8ChunkLen(const char* s, size_t len, size_t max) {
+  if (len <= max) return len;
+  size_t n = max;
+  while (n > 0 && ((uint8_t)s[n] & 0xC0) == 0x80) n--;  // s[n] là byte nối → lùi về đầu ký tự
+  return n ? n : max;
+}
+
+
+// =====================================================================
+// FILE 5: uno/main.cpp (Code nạp cho Arduino UNO: PIR, siêu âm SRF05, còi, LCD 1602)
+// Đường dẫn trong repo: firmware/uno/src/main.cpp
+// =====================================================================
+// Arduino UNO — NÚT 5V (slave I/O). Đọc PIR + SRF05, gửi cạnh lên cho NodeMCU;
+// nhận lệnh còi + dòng 1 LCD từ NodeMCU. Dòng 2 LCD tự hiện PIR + khoảng cách.
+// Protocol: docs/PROTOCOL.md. Pin: docs/WIRING.md. UART SoftwareSerial 9600 ↔ NodeMCU.
+#include <Arduino.h>
+#include <LiquidCrystal.h>
+#include <SoftwareSerial.h>
+
+#include "pir_filter.h"
+
+#define PIN_LINK_RX 2   // ← NodeMCU P27 (TX1)
+#define PIN_LINK_TX 3   // → R1/R2 chia áp → NodeMCU P26 (RX1)
+#define PIN_PIR     4
+#define PIN_TRIG    5
+#define PIN_ECHO    6
+#define PIN_BUZZER  A0  // → R3 1k → base Q1 (NPN), active HIGH
+
+// SRF05: vật coi như "đi qua khung cửa" khi khoảng cách nằm trong dải DOOR_MIN_CM..DOOR_CM.
+#ifdef STANDALONE_DEMO
+#define PROX_MIN_CM     1
+#define PROX_ON_COUNT   2
+#define PROX_CM         10    // demo 1 board: vật trong 10cm trước SRF05 → còi kêu tại chỗ
+#define DOOR_MIN_CM     2
+#define DOOR_CM         120
+#define PROX_MISS_LIMIT 5     // số lần -1 liên tiếp coi là vật đã đi
+#else
+// Bản 3 board: chỉ tính vật lướt qua trong dải 20–30cm (W chốt 2026-11-02). Gần hơn hay xa hơn đều bỏ qua.
+#define PROX_MIN_CM     20
+#define PROX_ON_COUNT   1     // lướt nhanh chỉ kịp 1 lần đo 60ms (đo 2026-11-02: DOOR=4, NEAR=0 khi còn cần 2)
+#define PROX_CM         30
+#define DOOR_MIN_CM     20
+#define DOOR_CM         30
+#define PROX_MISS_LIMIT 50    // ~3s: clone SRF05 hay trả -1 xen giữa, kết thúc sớm sẽ gửi NEAR lặp thành báo giả
+#endif
+#define DOOR_REFRACT_MS 600   // trơ sau mỗi lần báo DOOR, nuốt rung
+#define BUZZER_SAFETY_MS 60000UL  // tự tắt còi nếu mất lệnh BUZ:0
+#define STATUS_MS        1000UL   // S:<pir>,<cm> gửi Node, kiêm heartbeat
+#define WARMUP_MS        30000UL  // sau boot chưa báo PIR/NEAR, tránh hú nhầm khi vừa cấp nguồn
+#define SIREN_BEEP_MS    150      // nhịp hú khi Node bật còi
+#define LCD_RESYNC_SIREN_MS 2000UL
+#define LCD_RESYNC_IDLE_MS  30000UL
+#define PIR_STABLE_MS    300UL    // tín hiệu phải giữ nguyên ngần này mới tính (nhiễu đo được <200ms)
+#define PIR_MIN_GAP_MS   5000UL   // 2 lần báo PIR cách nhau tối thiểu
+
+LiquidCrystal lcd(7, 8, 9, 10, 11, 12);  // RS, E, D4..D7
+SoftwareSerial link(PIN_LINK_RX, PIN_LINK_TX);
+
+static char rx[20];
+static char lcdLine1[17] = "";
+static uint8_t rxLen = 0;
+static PirFilter pirFilter(PIR_STABLE_MS, PIR_MIN_GAP_MS);
+static bool inBeam = false;
+static unsigned long doorRefractUntil = 0;
+static bool buzzerOn = false;
+static unsigned long buzzerOffAt = 0;
+static bool proxAlarm = false;       // báo động cận cảnh (SRF05 ≤ PROX_CM) đang kích
+static bool motionAlarm = false;     // báo động chuyển động (PIR mức cao) đang kích
+static long lastCm = -1;
+#define BEEP_MS        200            // bíp khoảng cách (chậm)
+#define MOTION_BEEP_MS 90             // bíp chuyển động (nhanh, dồn dập)
+
+static long distanceCm() {
+  // Clone HY-SRF05 giữ Echo HIGH khi không có vọng → pulseIn timeout trả 0 → -1.
+  digitalWrite(PIN_TRIG, LOW);
+  delayMicroseconds(2);
+  digitalWrite(PIN_TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(PIN_TRIG, LOW);
+  unsigned long us = pulseIn(PIN_ECHO, HIGH, 30000UL);  // timeout ~5m
+  return us ? (long)(us / 58) : -1;
+}
+
+static void setBuzzer(bool on) {
+  if (on != buzzerOn) digitalWrite(PIN_BUZZER, on ? HIGH : LOW);  // BUZ:1 lặp lại không làm vấp nhịp hú
+  buzzerOn = on;
+  if (on) buzzerOffAt = millis() + BUZZER_SAFETY_MS;
+}
+
+static void handleLine() {
+  if (strcmp(rx, "BUZ:1") == 0) {
+    setBuzzer(true);
+  } else if (strcmp(rx, "BUZ:0") == 0) {
+    setBuzzer(false);
+  } else if (strncmp(rx, "L1:", 3) == 0) {
+    // SoftwareSerial bán song công nên dòng có thể méo: bỏ qua, Node gửi lại sau vài giây.
+    for (const char* p = rx + 3; *p; p++)
+      if (*p < 0x20 || *p > 0x7E) return;
+    if (strcmp(rx + 3, lcdLine1) == 0) return;
+    strncpy(lcdLine1, rx + 3, sizeof lcdLine1 - 1);
+    lcd.setCursor(0, 0);
+    lcd.print("                ");  // xoá dòng 1
+    lcd.setCursor(0, 0);
+    lcd.print(rx + 3);
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  link.begin(9600);
+  pinMode(PIN_PIR, INPUT);
+  pinMode(PIN_TRIG, OUTPUT);
+  pinMode(PIN_ECHO, INPUT);
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
+  lcd.begin(16, 2);
+  lcd.print("Security Cam");
+  lcd.setCursor(0, 1);
+  lcd.print("khoi dong...");
+  Serial.println(F("=== UNO node 5V === PIR D4, SRF05 D5/D6, LCD D7-12, coi A0, link D2/D3"));
+  link.println(F("HELLO UNO"));
+}
+
+void loop() {
+  // 0) Test còi trực tiếp qua USB (COM4): gõ 'B'/'1' = bật, 'b'/'0' = tắt. Bỏ qua Node.
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == 'B' || c == '1') { setBuzzer(true); Serial.println(F("BUZZER ON")); }
+    else if (c == 'b' || c == '0') { setBuzzer(false); Serial.println(F("BUZZER OFF")); }
+  }
+
+  // 1) Nhận lệnh từ NodeMCU
+  while (link.available()) {
+    char c = link.read();
+    if (c == '\n') {
+      rx[rxLen] = 0;
+      if (rxLen) {
+        // BUZ và L1 lặp định kỳ, không in kẻo ngập log
+        if (strncmp(rx, "BUZ:", 4) != 0 && !(strncmp(rx, "L1:", 3) == 0 && strcmp(rx + 3, lcdLine1) == 0)) {
+          Serial.print(F("[NODE] "));
+          Serial.println(rx);
+        }
+        handleLine();
+      }
+      rxLen = 0;
+    } else if (c != '\r' && rxLen < sizeof(rx) - 1) {
+      rx[rxLen++] = c;
+    }
+  }
+
+  // 2) An toàn còi: tự tắt nếu quá lâu không có BUZ:0
+  if (buzzerOn && (long)(millis() - buzzerOffAt) >= 0) setBuzzer(false);
+
+  // 3) PIR: cạnh lên → gửi Node; mức cao → báo động chuyển động (còi bíp suốt khi PIR=1, về 0 thì tắt).
+  bool pirEdge = pirFilter.update(digitalRead(PIN_PIR), millis());
+  bool pir = pirFilter.level();
+  bool warmedUp = millis() >= WARMUP_MS;
+  if (pirEdge && warmedUp) {
+    link.println(F("PIR"));
+    Serial.println(F("TX PIR"));
+  }
+  if (pir != motionAlarm) {
+    motionAlarm = pir;
+    Serial.println(pir ? F("PIR 0->1 : CHUYEN DONG") : F("PIR 1->0 : het"));
+  }
+
+  // 4) SRF05: đo định kỳ, báo DOOR khi vật đi vào vùng khung cửa (cạnh vào)
+  static unsigned long lastPing = 0;
+  if (millis() - lastPing >= 60) {
+    lastPing = millis();
+    long cm = distanceCm();
+    lastCm = cm;
+
+    // Vật trong PROX_CM trước SRF05: bản 3 board gửi NEAR 1 lần, bản demo kêu tại chỗ.
+    // Chống dội: BẬT sau PROX_ON_COUNT lần đo liên tiếp trong tầm; TẮT chỉ sau 5 lần liên tiếp ra ngoài tầm
+    // (~300ms) để nuốt các lần SRF05 clone trả -1 xen giữa.
+    static uint8_t nearCount = 0, farCount = 0, missCount = 0;
+    if (cm >= PROX_MIN_CM && cm <= PROX_CM) {
+      if (nearCount < 10) nearCount++;
+      farCount = 0;
+      missCount = 0;
+    } else if (cm < 0) {
+      if (missCount < 255) missCount++;
+      nearCount = 0;
+    } else {
+      if (farCount < 10) farCount++;
+      missCount = 0;
+      nearCount = 0;
+    }
+    if (!proxAlarm && nearCount >= PROX_ON_COUNT) {
+      proxAlarm = true;
+      Serial.println(F("PROX! co nguoi lai gan"));
+      if (warmedUp) link.println(F("NEAR"));
+    } else if (proxAlarm && (farCount >= 5 || missCount >= PROX_MISS_LIMIT)) {
+      proxAlarm = false;
+      Serial.println(F("PROX het"));
+    }
+
+    bool nowInBeam = (cm >= DOOR_MIN_CM && cm <= DOOR_CM);
+    if (nowInBeam && !inBeam && (long)(millis() - doorRefractUntil) >= 0) {
+      link.println(F("DOOR"));
+      Serial.println(F("TX DOOR"));
+      doorRefractUntil = millis() + DOOR_REFRACT_MS;
+    }
+    inBeam = nowInBeam;
+  }
+
+#ifdef STANDALONE_DEMO
+  // 4b) Demo 1 board: còi bíp tại chỗ. Chuyển động = nhanh (ưu tiên), khoảng cách = chậm. Hết thì tắt dứt.
+  static unsigned long beepT = 0;
+  static bool beepPhase = false;
+  static bool wasAlarm = false;
+  unsigned long period = motionAlarm ? MOTION_BEEP_MS : (proxAlarm ? BEEP_MS : 0);
+  if (period) {
+    if (millis() - beepT >= period) {
+      beepT = millis();
+      beepPhase = !beepPhase;
+      setBuzzer(beepPhase);
+    }
+  } else if (wasAlarm) {  // vừa hết mọi báo động → tắt dứt (không đụng còi do nguồn khác)
+    setBuzzer(false);
+    beepPhase = false;
+  }
+  wasAlarm = (period != 0);
+#else
+  // 4b) Bản 3 board: còi chỉ theo lệnh BUZ từ Node (Node biết armed); BUZ:1 kêu thành nhịp hú.
+  static unsigned long sirenT = 0;
+  static bool sirenPhase = false;
+  if (buzzerOn) {
+    if (millis() - sirenT >= SIREN_BEEP_MS) {
+      sirenT = millis();
+      sirenPhase = !sirenPhase;
+      digitalWrite(PIN_BUZZER, sirenPhase ? HIGH : LOW);
+    }
+  } else {
+    sirenPhase = false;
+  }
+#endif
+
+  // 4c) Trạng thái cảm biến + heartbeat cho Node
+  static unsigned long lastStatus = 0;
+  if (millis() - lastStatus >= STATUS_MS) {
+    lastStatus = millis();
+    link.print(F("S:"));
+    link.print(pir ? 1 : 0);
+    link.print(',');
+    link.println(lastCm);
+  }
+
+  // 5) LCD dòng 2: trạng thái cảm biến cục bộ
+  static unsigned long lastLcd = 0;
+#ifndef STANDALONE_DEMO
+  // Còi đóng cắt có thể làm LCD lệch nhịp 4-bit, rác giữ nguyên tới khi khởi tạo lại. begin() chặn ~60ms.
+  static unsigned long lastResync = 0;
+  static bool buzzerWas = false;
+  if (buzzerOn != buzzerWas || millis() - lastResync >= (buzzerOn ? LCD_RESYNC_SIREN_MS : LCD_RESYNC_IDLE_MS)) {
+    buzzerWas = buzzerOn;
+    lastResync = millis();
+    lcd.begin(16, 2);
+    lcd.setCursor(0, 0);
+    lcd.print(lcdLine1);
+    lastLcd = millis() - 400;  // vẽ lại dòng 2 ngay
+  }
+#endif
+  if (millis() - lastLcd >= 400) {
+    lastLcd = millis();
+    char buf[17];
+    if (lastCm < 0)
+      snprintf(buf, sizeof buf, "PIR:%d D:--cm %s ", pir, buzzerOn ? "B" : " ");
+    else
+      snprintf(buf, sizeof buf, "PIR:%d D:%3ldcm %s", pir, lastCm, buzzerOn ? "B" : " ");
+    lcd.setCursor(0, 1);
+    lcd.print(buf);
+    // (bỏ in định kỳ qua USB — chỉ in khi PIR/PROX đổi trạng thái; LCD vẫn hiện liên tục)
+  }
+}
+
+
+// =====================================================================
+// FILE 6: nodemcu/main.cpp (Code nạp cho NodeMCU-32: bộ não báo động + Bluetooth)
+// Đường dẫn trong repo: firmware/nodemcu/src/main.cpp
+// =====================================================================
+// NodeMCU-32 — BỘ ĐIỀU KHIỂN (não). FSM arm/cooldown + hướng ra/vào (lib/core).
+// 3 đường: UNO (Serial1 9600) · ESP32-CAM (Serial2 115200) · BLE điện thoại (SoftwareSerial 38400).
+// 2026-11-13: BLE là kênh người dùng DUY NHẤT (app Android "Serial Bluetooth Terminal", bỏ Telegram/WiFi):
+// Node gửi mọi thông báo; CAM chỉ chụp/quay/ghi SD và trả lời truy vấn (MSG:). Protocol: docs/PROTOCOL.md.
+#include <Arduino.h>
+#include <Preferences.h>
+#include <SoftwareSerial.h>
+#include <sys/time.h>
+
+#include <string>
+
+#include "core.h"
+
+#define PIN_BT_RX    32  // ← ZS-040 TXD
+#define PIN_BT_TX    33  // → ZS-040 RXD
+#define PIN_BT_STATE 34  // ← ZS-040 STATE (tuỳ chọn)
+#define PIN_UNO_RX   26  // ← UNO D3 (qua cầu chia áp)
+#define PIN_UNO_TX   27  // → UNO D2
+#define PIN_CAM_RX   16  // ← ESP32-CAM IO12
+#define PIN_CAM_TX   17  // → ESP32-CAM IO13
+
+#define ALERT_COOLDOWN_MS   60000UL
+#define SIREN_DURATION_MS   30000UL
+#define DIRECTION_WINDOW_MS 4000UL   // cửa sổ ghép PIR↔SRF05 thành 1 lượt ra/vào
+#define UNO_TIMEOUT_MS      5000UL   // không nghe UNO quá lâu → báo mất cảm biến
+#define STATUS_MS           1000UL   // ST:* gửi CAM, kiêm heartbeat
+#define CAM_TIMEOUT_MS      5000UL   // CAM gửi HB mỗi 1s
+#define NOTIFY_MIN_MS       60000UL  // thông báo thường: mỗi loại tối đa 1 tin/phút
+#define BT_CHUNK            20       // BLE notify 20 byte/gói
+#define BT_GAP_MS           25       // giãn cách giữa các gói để module kịp đẩy đi
+#define BT_QUEUE_MAX        4096     // đầy thì bỏ tin mới (điện thoại không kết nối lâu)
+#define TZ_INFO             "ICT-7"  // UTC+7
+
+static EspSoftwareSerial::UART bt;
+static HardwareSerial& uno = Serial1;
+static HardwareSerial& cam = Serial2;
+
+static EventManager events(ALERT_COOLDOWN_MS);
+static DirectionDetector dir(DIRECTION_WINDOW_MS);
+static SirenTimer siren;
+static Preferences prefs;
+
+static LinkWatch unoLink(UNO_TIMEOUT_MS);
+static bool unoPir = false;
+static int unoCm = -1;
+
+static LinkWatch camLink(CAM_TIMEOUT_MS);
+static EventThrottle throttle(NOTIFY_MIN_MS);
+static bool notifyOn = true;
+
+// ---- BLE: hàng đợi gửi, nhả từng gói ≤20B không cắt đôi ký tự UTF-8 ----
+// bt.write chặn ~260µs/byte; gửi dồn cả dòng dài làm nghẽn đọc UART và tràn bộ đệm module.
+static std::string btQueue;
+
+static void btSay(const char* text) {
+  Serial.printf("[>BLE] %s\n", text);
+  if (btQueue.size() + strlen(text) + 2 > BT_QUEUE_MAX) return;
+  btQueue += text;
+  btQueue += "\r\n";
+}
+static void btSay(const String& text) { btSay(text.c_str()); }
+
+static void btPump() {
+  static uint32_t last = 0;
+  if (btQueue.empty() || millis() - last < BT_GAP_MS) return;
+  last = millis();
+  size_t n = utf8ChunkLen(btQueue.data(), btQueue.size(), BT_CHUNK);
+  bt.write((const uint8_t*)btQueue.data(), n);
+  btQueue.erase(0, n);
+}
+
+// ---- giờ: người dùng đặt qua BLE (không còn NTP). Node giữ giờ, gửi lại cho CAM mỗi lần CAM khởi động ----
+static bool clockSet() { return time(nullptr) >= 1704067200L; }  // ≥ 2024-01-01
+static String nowStr() {
+  if (!clockSet()) return "uptime+" + String(millis() / 1000) + "s";
+  time_t t = time(nullptr);
+  struct tm tm;
+  localtime_r(&t, &tm);
+  char buf[24];
+  strftime(buf, sizeof buf, "%Y-%m-%d %H:%M:%S", &tm);
+  return buf;
+}
+static void sendClockToCam() {
+  if (!clockSet()) return;
+  char l[24];
+  snprintf(l, sizeof l, "TIME:%ld", (long)time(nullptr));
+  cam.println(l);
+}
+
+// Thông báo hệ thống/cảnh báo: luôn gửi. Thông báo thường: tắt được bằng "notify off", 1 tin/phút/loại.
+static void notifyAlways(const char* emoji, const char* event) {
+  btSay(String(emoji) + " " + eventLabel(event) + " — " + nowStr());
+}
+static void notifyActivity(const char* event) {
+  if (notifyOn && throttle.allow(event, millis())) notifyAlways("👁", event);
+}
+
+// ---- tiện ích gửi ----
+static void toCam(const char* s) { cam.println(s); Serial.printf("[>CAM] %s\n", s); }
+static void toUno(const char* s) { uno.println(s); Serial.printf("[>UNO] %s\n", s); }
+
+static void lcdStatusLine(char* l, size_t n) {
+  snprintf(l, n, "L1:%s %s", events.armed() ? "ARMED" : "disarm", siren.active(millis()) ? "!COI" : "");
+}
+
+static void pushLcdStatus() {
+  char l[20];
+  lcdStatusLine(l, sizeof l);
+  toUno(l);
+}
+
+static void setArmed(bool on) {
+  bool changed = on != events.armed();
+  events.setArmed(on);
+  prefs.putBool("armed", on);
+  toCam(on ? "ARM:1" : "ARM:0");
+  pushLcdStatus();
+  if (changed) notifyAlways(on ? "🛡" : "🔓", on ? "ARMED" : "DISARMED");
+  else btSay(on ? "🛡 Báo động vẫn đang BẬT" : "🔓 Báo động vẫn đang TẮT");
+}
+
+static void sirenStart() {
+  bool was = siren.active(millis());
+  siren.start(millis(), SIREN_DURATION_MS);
+  toUno("BUZ:1");
+  toCam("SIREN:1");
+  pushLcdStatus();
+  if (!was) notifyAlways("🔊", "SIREN_ON");
+}
+static void sirenStop() {
+  bool was = siren.active(millis());
+  siren.stop();
+  toUno("BUZ:0");
+  toCam("SIREN:0");
+  pushLcdStatus();
+  if (was) notifyAlways("🔇", "SIREN_OFF");
+}
+
+// Cảnh báo xâm nhập: báo điện thoại ngay từ Node (không chờ CAM), CAM chụp/quay rồi báo tên file.
+static void raiseAlert(const char* event) {
+  char l[24];
+  snprintf(l, sizeof l, "ALERT:%s", event);
+  toCam(l);
+  notifyAlways("🚨 XÂM NHẬP:", event);
+  if (!camLink.up()) btSay("⚠️ Mất liên lạc ESP32-CAM: cảnh báo này không có ảnh/clip");
+}
+
+// ---- sự kiện cảm biến từ UNO ----
+static void onMotion() {
+  // lịch sử ra/vào: PIR hoàn tất một cặp với SRF05?
+  Direction d = dir.onPir(millis());
+  if (d == Direction::ENTER) { toCam("LOG:ENTER"); notifyActivity("ENTER"); }
+  else if (d == Direction::EXIT) { toCam("LOG:EXIT"); notifyActivity("EXIT"); }
+
+  // báo động: PIR là nguồn kích
+  Action a = events.onEvent(EventType::MOTION, millis());
+  if (a.alert) raiseAlert("MOTION");
+  else if (a.log) toCam("LOG:MOTION");  // armed còn cooldown: vừa có cảnh báo, không nhắn thêm
+  else notifyActivity("MOTION");        // disarmed: chỉ thông báo, không ghi lịch sử
+  if (a.siren) sirenStart();
+}
+
+static void onNear() {
+  Action a = events.onEvent(EventType::NEAR, millis());
+  if (a.alert) raiseAlert("NEAR");
+  else if (a.log) toCam("LOG:NEAR");
+  else notifyActivity("NEAR");
+  if (a.siren) sirenStart();
+}
+
+static void onDoor() {
+  Direction d = dir.onSrf05(millis());
+  if (d == Direction::ENTER) { toCam("LOG:ENTER"); notifyActivity("ENTER"); }
+  else if (d == Direction::EXIT) { toCam("LOG:EXIT"); notifyActivity("EXIT"); }
+  // DOOR (khung cửa) chỉ góp vào hướng ra/vào; báo động siêu âm đi qua NEAR, ngưỡng gần hơn.
+}
+
+// ---- parser từng đường ----
+static void handleUno(char* line) {
+  unoLink.seen(millis());
+  if (parseSensorLine(line, unoPir, unoCm)) return;  // 1 dòng/giây, không in kẻo ngập log
+  Serial.printf("[UNO] %s\n", line);  // debug: thấy mọi byte UNO gửi sang (xác nhận link)
+  if (!strcmp(line, "PIR")) onMotion();
+  else if (!strcmp(line, "DOOR")) onDoor();
+  else if (!strcmp(line, "NEAR")) onNear();
+}
+
+static void handleCam(char* line) {
+  camLink.seen(millis());
+  if (!strcmp(line, "HB")) return;  // 1 dòng/giây, không in
+  if (!strncmp(line, "MSG:", 4)) { btSay(line + 4); return; }  // tin CAM gửi điện thoại (đã in ở btSay)
+  Serial.printf("[CAM] %s\n", line);
+  if (!strncmp(line, "CMD:", 4)) {
+    char* p = line + 4;
+    if (!strcmp(p, "ARM")) setArmed(true);
+    else if (!strcmp(p, "DISARM")) { setArmed(false); sirenStop(); }
+    else if (!strcmp(p, "SIREN:ON")) sirenStart();
+    else if (!strcmp(p, "SIREN:OFF")) sirenStop();
+    else if (!strcmp(p, "HELLO")) { toCam(events.armed() ? "ARM:1" : "ARM:0"); sendClockToCam(); }
+  }
+}
+
+static const char HELP_TEXT[] =
+    "Lệnh: arm · disarm · status · snap · clip · siren on|off · notify on|off · history [n] · "
+    "time YYYY-MM-DD HH:MM · help";
+
+// Lệnh cần CAM: báo thẳng khi mất CAM thay vì im lặng.
+static void toCamOrWarn(const char* line) {
+  if (camLink.up()) toCam(line);
+  else btSay("⚠️ Mất liên lạc ESP32-CAM, lệnh này chưa có tác dụng");
+}
+
+static void statusReply() {
+  bool unoOk = unoLink.up();
+  btSay(String("🛡 ") + (events.armed() ? "ARMED" : "DISARMED") + " · 🔊 Còi " +
+        (siren.active(millis()) ? "ĐANG HÚ" : "tắt") + " · 🔔 Thông báo " + (notifyOn ? "bật" : "tắt"));
+  btSay(String("🔗 UNO ") + (unoOk ? "tốt" : "MẤT") + " · CAM " + (camLink.up() ? "tốt" : "MẤT") + " · 🕒 " + nowStr());
+  if (camLink.up()) toCam("Q:STATUS");  // CAM trả thêm camera/SD/siêu âm
+}
+
+// Lệnh text từ điện thoại (BLE) hoặc USB. Chấp nhận dấu '/' đầu như lệnh Telegram cũ.
+static void runTextCommand(char* line) {
+  if (*line == '/') line++;
+  char* arg = (char*)"";
+  char* sp = strchr(line, ' ');
+  if (sp) { *sp = 0; arg = sp + 1; }
+  for (char* c = line; *c; c++) *c = tolower(*c);
+
+  if (!strcmp(line, "arm")) setArmed(true);
+  else if (!strcmp(line, "disarm")) { setArmed(false); sirenStop(); }
+  else if (!strcmp(line, "siren")) {
+    if (!strcmp(arg, "on")) sirenStart();
+    else if (!strcmp(arg, "off")) sirenStop();
+    else btSay("Dùng: siren on | siren off");
+  } else if (!strcmp(line, "status")) statusReply();
+  else if (!strcmp(line, "snap")) toCamOrWarn("SNAP");
+  else if (!strcmp(line, "clip")) toCamOrWarn("CLIP");
+  else if (!strcmp(line, "history")) {
+    char q[24];
+    snprintf(q, sizeof q, "Q:HISTORY:%d", atoi(arg));
+    toCamOrWarn(q);
+  } else if (!strcmp(line, "notify")) {
+    if (!strcmp(arg, "on") || !strcmp(arg, "off")) {
+      notifyOn = !strcmp(arg, "on");
+      prefs.putBool("notify", notifyOn);
+    }
+    btSay(String("🔔 Thông báo thường: ") + (notifyOn ? "bật" : "tắt") + ". Cảnh báo và lỗi liên lạc luôn gửi.");
+  } else if (!strcmp(line, "time")) {
+    ClockTime t;
+    if (!parseClockTime(arg, t)) { btSay("Dùng: time 2026-11-13 14:30 (giờ Việt Nam)"); return; }
+    struct tm tm = {};
+    tm.tm_year = t.year - 1900; tm.tm_mon = t.month - 1; tm.tm_mday = t.day;
+    tm.tm_hour = t.hour; tm.tm_min = t.minute; tm.tm_sec = t.second; tm.tm_isdst = -1;
+    struct timeval tv = {mktime(&tm), 0};
+    settimeofday(&tv, nullptr);
+    sendClockToCam();
+    btSay("🕒 Đã đặt giờ: " + nowStr());
+  } else if (!strcmp(line, "help")) btSay(HELP_TEXT);
+  else btSay(String("? Không hiểu lệnh '") + line + "'. " + HELP_TEXT);
+}
+static void handleBt(char* line) { runTextCommand(line); }
+// Điều khiển qua USB Serial (COM5): cùng bộ lệnh như BLE, khỏi cần điện thoại. Trả lời in ra USB qua log [>BLE].
+static void handleUsb(char* line) {
+  Serial.printf("USB> %s\n", line);
+  runTextCommand(line);
+}
+
+// đọc 1 stream theo dòng vào buf riêng, gọi handler
+template <uint8_t SLOT, size_t CAP>
+static void pump(Stream& in, void (*handler)(char*)) {
+  static char buf[CAP];
+  static size_t len = 0;
+  while (in.available()) {
+    char c = in.read();
+    if (c == '\n' || len == CAP - 1) {
+      buf[len] = 0;
+      if (len) handler(buf);
+      len = 0;
+    } else if (c != '\r') {
+      buf[len++] = c;
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+  Serial.printf("\n=== NodeMCU-32 controller ===  chip %s rev%d, PSRAM %u KB\n", ESP.getChipModel(),
+                ESP.getChipRevision(), ESP.getPsramSize() / 1024);
+
+  bt.begin(38400, SWSERIAL_8N1, PIN_BT_RX, PIN_BT_TX);   // module BLE "HC-05" @38400 (đo 2026-10-31)
+  uno.begin(9600, SERIAL_8N1, PIN_UNO_RX, PIN_UNO_TX);
+  cam.setRxBufferSize(1024);  // CAM xả nhiều dòng MSG (history) liền nhau
+  cam.begin(115200, SERIAL_8N1, PIN_CAM_RX, PIN_CAM_TX);
+  pinMode(PIN_BT_STATE, INPUT);
+
+  setenv("TZ", TZ_INFO, 1);
+  tzset();
+  prefs.begin("secam", false);
+  notifyOn = prefs.getBool("notify", true);
+  events.setArmed(prefs.getBool("armed", false));
+  Serial.printf("[boot] armed=%d (khôi phục từ NVS)\n", events.armed());
+
+  toCam(events.armed() ? "ARM:1" : "ARM:0");
+  pushLcdStatus();
+  Serial.println("BT 38400 (P32/P33) · UNO 9600 (P26/P27) · CAM 115200 (P16/P17)");
+  btSay(String("✅ Hệ thống khởi động · ") + (events.armed() ? "ARMED" : "DISARMED") + " · gõ help để xem lệnh");
+}
+
+void loop() {
+  pump<0, 32>(uno, handleUno);
+  pump<1, 256>(cam, handleCam);
+  pump<2, 48>(bt, handleBt);
+  pump<3, 64>(Serial, handleUsb);  // điều khiển qua USB (COM5)
+  btPump();
+
+  // còi hết giờ → tắt
+  static bool sirenWas = false;
+  bool sirenNow = siren.active(millis());
+  if (sirenWas && !sirenNow) { toUno("BUZ:0"); toCam("SIREN:0"); pushLcdStatus(); notifyAlways("🔇", "SIREN_OFF"); }
+  sirenWas = sirenNow;
+
+  // Liên lạc UNO + trạng thái gửi CAM. Trong UNO_TIMEOUT_MS đầu chưa kết luận mất (đang cùng khởi động).
+  LinkWatch::Change ch = unoLink.poll(millis());
+  if (ch == LinkWatch::Change::LOST) notifyAlways("⚠️", "UNO_LOST");
+  else if (ch == LinkWatch::Change::RESTORED) notifyAlways("✅", "UNO_OK");
+  LinkWatch::Change cc = camLink.poll(millis());
+  if (cc == LinkWatch::Change::LOST) notifyAlways("⚠️", "CAM_LOST");
+  else if (cc == LinkWatch::Change::RESTORED) notifyAlways("✅", "CAM_OK");
+
+  static uint32_t lastStatus = 0;
+  if (millis() - lastStatus >= STATUS_MS) {
+    lastStatus = millis();
+    bool unoOk = unoLink.up() || millis() < UNO_TIMEOUT_MS;
+    char st[40];
+    snprintf(st, sizeof st, "ST:%d,%d,%d,%d,%d", events.armed(), sirenNow, unoOk, unoLink.up() && unoPir,
+             unoLink.up() ? unoCm : -1);
+    cam.println(st);  // không qua toCam: 1 dòng/giây sẽ ngập log USB
+
+    // UNO bỏ dòng L1 bị méo; gửi lại định kỳ để LCD tự đúng lại.
+    static uint8_t lcdTick = 0;
+    if (++lcdTick >= 3) {
+      lcdTick = 0;
+      char l[20];
+      lcdStatusLine(l, sizeof l);
+      uno.println(l);
+    }
+
+    // SoftwareSerial của UNO bán song công: lệnh tới đúng lúc UNO đang gửi S: có thể mất → lặp lại.
+    static uint8_t buzOffRepeats = 0;
+    if (sirenNow) {
+      uno.println("BUZ:1");
+      buzOffRepeats = 3;
+    } else if (buzOffRepeats) {
+      uno.println("BUZ:0");
+      buzOffRepeats--;
+    }
+  }
+}
+
+
+// =====================================================================
+// FILE 7: cam/app.h (ESP32-CAM: giao diện giữa các module)
+// Đường dẫn trong repo: firmware/cam/src/app.h
+// =====================================================================
+// Giao diện giữa các module firmware ESP32-CAM (bản rút gọn: không có sensor/siren cục bộ,
+// trạng thái báo động + hướng ra/vào nằm ở NodeMCU, CAM chỉ cache để hiện status).
+#pragma once
+#include <Arduino.h>
+
+#include <string>
+#include <vector>
+
+#include "core.h"
+
+// main.cpp
+String nowString();
+bool isArmed();                 // cache từ Node (ARM:1/0)
+bool sirenActive();             // cache từ Node — chỉ để hiện status
+SensorState sensorState();      // bản sao trạng thái mới nhất từ dòng ST của Node
+bool nodeOnline();
+bool cameraOk();
+void nodeSend(const char* s);   // gửi 1 dòng sang NodeMCU (Serial2)
+void userMsg(const String& text);  // tin cho người dùng: MSG:<dòng> sang Node → BLE điện thoại (tách theo \n)
+
+// camera.cpp
+bool cameraInit();
+
+// storage.cpp
+bool storageInit();
+bool storageOk();
+void storageAppendLog(const std::string& line);
+String storageSavePhoto(const String& prefix);  // chụp + lưu, trả path hoặc ""
+bool storageWrite(const String& path, const uint8_t* data, size_t len);
+bool storageRead(const String& path, std::vector<uint8_t>& out);
+std::vector<std::string> storageHistory(size_t n);
+
+// media.cpp (non-blocking: đẩy hàng đợi cho task media, kết quả báo qua userMsg)
+void mediaStart();
+bool mediaAlertClip(const char* reason);  // ALERT: quay clip vào SD (ảnh đã chụp trong logEvent)
+bool mediaSnap();                         // SNAP: chụp 1 ảnh vào SD
+bool mediaClip();                         // CLIP: quay clip vào SD; false nếu đang có clip khác
+
+
+// =====================================================================
+// FILE 8: cam/camera.cpp (ESP32-CAM: khởi tạo camera OV3660)
+// Đường dẫn trong repo: firmware/cam/src/camera.cpp
+// =====================================================================
+// Camera ESP32-CAM AI-Thinker (OV3660). Pin: arduino-esp32 CameraWebServer camera_pins.h
+// (CAMERA_MODEL_AI_THINKER). Giống firmware/cam v0 đã verify chụp VGA OK.
+#include <esp_camera.h>
+
+#include "app.h"
+
+bool cameraInit() {
+  camera_config_t c = {};
+  c.pin_pwdn = 32;
+  c.pin_reset = -1;
+  c.pin_xclk = 0;
+  c.pin_sccb_sda = 26;
+  c.pin_sccb_scl = 27;
+  c.pin_d7 = 35;
+  c.pin_d6 = 34;
+  c.pin_d5 = 39;
+  c.pin_d4 = 36;
+  c.pin_d3 = 21;
+  c.pin_d2 = 19;
+  c.pin_d1 = 18;
+  c.pin_d0 = 5;
+  c.pin_vsync = 25;
+  c.pin_href = 23;
+  c.pin_pclk = 22;
+  c.xclk_freq_hz = 20000000;
+  c.ledc_timer = LEDC_TIMER_0;
+  c.ledc_channel = LEDC_CHANNEL_0;
+  c.pixel_format = PIXFORMAT_JPEG;
+  c.frame_size = FRAMESIZE_VGA;
+  c.jpeg_quality = 12;
+  c.fb_count = psramFound() ? 2 : 1;
+  c.fb_location = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
+  c.grab_mode = CAMERA_GRAB_LATEST;
+
+  esp_err_t err = esp_camera_init(&c);
+  if (err != ESP_OK) {
+    Serial.printf("[cam] init lỗi 0x%x — kiểm tra cáp camera / nguồn\n", err);
+    return false;
+  }
+  sensor_t* s = esp_camera_sensor_get();
+  uint16_t pid = s ? s->id.PID : 0;
+  Serial.printf("[cam] OK, sensor PID=0x%04x %s\n", pid, pid == 0x3660 ? "(OV3660 ✓)" : "(?)");
+  if (s) {
+    s->set_saturation(s, 1);   // OV3660 ảnh hơi ám xanh → tăng nhẹ saturation
+    s->set_whitebal(s, 1);
+    s->set_awb_gain(s, 1);
+  }
+  return true;
+}
+
+
+// =====================================================================
+// FILE 9: cam/storage.cpp (ESP32-CAM: thẻ microSD — lịch sử, ảnh, clip)
+// Đường dẫn trong repo: firmware/cam/src/storage.cpp
+// =====================================================================
+// Thẻ SD trên ESP32-CAM AI-Thinker — chế độ 1-bit (chỉ dùng CLK=IO14, CMD=IO15, D0=IO2),
+// để trống IO12/IO13 làm UART tới NodeMCU. events.csv (lịch sử) + /img (ảnh) + /clip (AVI).
+#include <SD_MMC.h>
+#include <esp_camera.h>
+
+#include <mutex>
+
+#include "app.h"
+#include "config.h"
+#include "core.h"
+
+static const char* LOG_PATH = "/events.csv";
+static std::mutex mu;
+static bool ok = false;
+
+bool storageInit() {
+  // true = 1-bit mode (dùng chân mặc định HS2: CLK14/CMD15/D0 2; IO12/13 còn trống cho UART).
+  ok = SD_MMC.begin("/sdcard", true);
+  if (!ok) {
+    Serial.println("[sd] không mount được thẻ — lịch sử/ảnh sẽ không lưu (cắm microSD FAT32)");
+    return false;
+  }
+  SD_MMC.mkdir("/img");
+  SD_MMC.mkdir("/clip");
+  if (!SD_MMC.exists(LOG_PATH)) {
+    File f = SD_MMC.open(LOG_PATH, FILE_WRITE);
+    if (f) f.println("time,event,mode,photo");
+  }
+  Serial.printf("[sd] OK, %llu MB\n", SD_MMC.cardSize() / (1024 * 1024));
+  return true;
+}
+
+bool storageOk() { return ok; }
+
+void storageAppendLog(const std::string& line) {
+  Serial.printf("[log] %s\n", line.c_str());
+  if (!ok) return;
+  std::lock_guard<std::mutex> g(mu);
+  File f = SD_MMC.open(LOG_PATH, FILE_APPEND);
+  if (f) f.println(line.c_str());
+}
+
+bool storageWrite(const String& path, const uint8_t* data, size_t len) {
+  if (!ok) return false;
+  std::lock_guard<std::mutex> g(mu);
+  File f = SD_MMC.open(path, FILE_WRITE);
+  if (!f) return false;
+  return f.write(data, len) == len;
+}
+
+String storageSavePhoto(const String& prefix) {
+  if (!ok) return "";  // không có thẻ thì khỏi giành camera với task Telegram
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (!fb) return "";
+  String path = "/img/" + prefix + "_" + String((uint32_t)time(nullptr)) + "_" + String(millis() % 1000) + ".jpg";
+  bool w = storageWrite(path, fb->buf, fb->len);
+  esp_camera_fb_return(fb);
+  return w ? path : "";
+}
+
+bool storageRead(const String& path, std::vector<uint8_t>& out) {
+  if (!ok) return false;
+  std::lock_guard<std::mutex> g(mu);
+  File f = SD_MMC.open(path, FILE_READ);
+  if (!f || f.isDirectory()) return false;
+  out.resize(f.size());
+  return f.read(out.data(), out.size()) == out.size();
+}
+
+std::vector<std::string> storageHistory(size_t n) {
+  TailLines tail(n);
+  if (!ok) return tail.lines();
+  std::lock_guard<std::mutex> g(mu);
+  File f = SD_MMC.open(LOG_PATH, FILE_READ);
+  if (!f) return tail.lines();
+  f.readStringUntil('\n');  // bỏ header
+  while (f.available()) {
+    String l = f.readStringUntil('\n');
+    l.trim();
+    if (l.length()) tail.push(l.c_str());
+  }
+  return tail.lines();
+}
+
+
+// =====================================================================
+// FILE 10: cam/media.cpp (ESP32-CAM: chụp ảnh, quay clip AVI vào thẻ SD)
+// Đường dẫn trong repo: firmware/cam/src/media.cpp
+// =====================================================================
+// Media: chụp ảnh + quay clip AVI vào thẻ SD (không còn WiFi/Telegram — kênh người dùng là BLE qua NodeMCU).
+// Kết quả báo bằng dòng MSG:<text> gửi Node → Node đẩy sang điện thoại (app Serial Bluetooth Terminal).
+// Quay clip mất CLIP_SECONDS → chạy task riêng để loop() vẫn đọc UART của Node.
+#include <esp_camera.h>
+
+#include "app.h"
+#include "config.h"
+#include "core.h"
+
+// kind: 0 = ALERT (ảnh + clip) · 1 = SNAP (chỉ ảnh) · 2 = CLIP (chỉ clip)
+struct MediaMsg { uint8_t kind; char reason[24]; };
+static QueueHandle_t mediaQ;
+static volatile bool clipBusy = false;
+
+// Ghi CLIP_SECONDS vào PSRAM rồi lưu SD. Trả path hoặc "".
+static String recordClip() {
+  uint8_t* buf = (uint8_t*)ps_malloc(CLIP_BUF_BYTES);
+  if (!buf) {
+    Serial.println("[clip] thiếu PSRAM");
+    return "";
+  }
+  sensor_t* s = esp_camera_sensor_get();
+  framesize_t fs = s ? s->status.framesize : FRAMESIZE_VGA;
+  AviBuilder avi(buf, CLIP_BUF_BYTES, resolution[fs].width, resolution[fs].height);
+
+  uint32_t start = millis();
+  while (millis() - start < CLIP_SECONDS * 1000UL) {
+    uint32_t t = millis();
+    camera_fb_t* fb = esp_camera_fb_get();
+    if (fb) {
+      bool room = avi.addFrame(fb->buf, fb->len);
+      esp_camera_fb_return(fb);
+      if (!room) break;
+    }
+    int32_t wait = CLIP_FRAME_MS - (int32_t)(millis() - t);
+    if (wait > 0) delay(wait);
+  }
+  size_t len = avi.finish(millis() - start);
+  Serial.printf("[clip] %u frame, %u KB\n", avi.frames(), (unsigned)(len / 1024));
+
+  String path = "/clip/clip_" + String((uint32_t)time(nullptr)) + ".avi";
+  bool ok = storageWrite(path, buf, len);
+  free(buf);
+  return ok ? path : String();
+}
+
+static void reportPhoto(const String& path) {
+  userMsg(path.length() ? "📷 Ảnh: " + path : String("⚠️ Chụp/lưu ảnh lỗi (camera hoặc thẻ SD)"));
+}
+
+static void reportClip(const String& path) {
+  userMsg(path.length() ? "🎥 Clip: " + path : String("⚠️ Quay/lưu clip lỗi (PSRAM hoặc thẻ SD)"));
+}
+
+static void mediaTask(void*) {
+  MediaMsg m;
+  for (;;) {
+    if (xQueueReceive(mediaQ, &m, portMAX_DELAY) != pdTRUE) continue;
+    if (m.kind == 1) {
+      reportPhoto(storageSavePhoto("snap"));
+    } else if (m.kind == 2) {
+      reportClip(recordClip());
+      clipBusy = false;
+    } else {
+      // Ảnh cảnh báo đã chụp trong logEvent (main.cpp). Ở đây chỉ quay clip.
+      reportClip(recordClip());
+      clipBusy = false;
+    }
+  }
+}
+
+// Đang có clip thì bỏ: clip xếp hàng sẽ quay trễ, không còn ghi được sự kiện.
+static bool enqueue(uint8_t kind, const char* reason) {
+  if (!mediaQ) return false;
+  if (kind != 1) {
+    if (clipBusy) return false;
+    clipBusy = true;
+  }
+  MediaMsg m;
+  m.kind = kind;
+  strncpy(m.reason, reason ? reason : "", sizeof m.reason - 1);
+  m.reason[sizeof m.reason - 1] = 0;
+  if (xQueueSend(mediaQ, &m, 0) != pdTRUE) {
+    if (kind != 1) clipBusy = false;
+    return false;
+  }
+  return true;
+}
+
+bool mediaAlertClip(const char* reason) { return enqueue(0, reason); }
+bool mediaSnap() { return enqueue(1, nullptr); }
+bool mediaClip() { return enqueue(2, nullptr); }
+
+void mediaStart() {
+  mediaQ = xQueueCreate(4, sizeof(MediaMsg));
+  xTaskCreatePinnedToCore(mediaTask, "media", 8192, nullptr, 1, nullptr, 0);
+}
+
+
+// =====================================================================
+// FILE 11: cam/main.cpp (Code nạp cho ESP32-CAM: nhận lệnh từ NodeMCU, ghi lịch sử, trả lời truy vấn)
+// Đường dẫn trong repo: firmware/cam/src/main.cpp
+// =====================================================================
+// ESP32-CAM AI-Thinker — CAMERA + SD (không WiFi/Telegram, 2026-11-13: kênh người dùng = BLE qua NodeMCU).
+// Nhận sự kiện/lệnh từ NodeMCU qua Serial2 (IO13 RX / IO12 TX, 115200). Protocol: docs/PROTOCOL.md.
+// Node quyết định báo động + gửi thông báo lên điện thoại; CAM chụp/quay/ghi SD và trả lời truy vấn (Q:*).
+#include <Arduino.h>
+#include <sys/time.h>
+
+#include "app.h"
+#include "config.h"
+
+#define LINK_RX 13  // ← NodeMCU P17 (TX2)
+#define LINK_TX 12  // → NodeMCU P16 (RX2). IO12 strapping: chỉ làm ngõ ra
+
+static SensorState g_state;                // chỉ cập nhật từ dòng ST của Node
+static bool g_stateSeen = false;
+static bool g_cameraOk = false;
+bool cameraOk() { return g_cameraOk; }
+static LinkWatch g_nodeLink(NODE_TIMEOUT_MS);
+
+bool isArmed() { return g_state.armed; }
+bool sirenActive() { return g_state.siren; }
+SensorState sensorState() { return g_state; }
+bool nodeOnline() { return g_nodeLink.up(); }
+
+void nodeSend(const char* s) {
+  Serial2.println(s);
+  Serial.printf("[>NODE] %s\n", s);
+}
+
+// Mỗi dòng của text thành 1 dòng MSG: (Node chuyển nguyên văn sang BLE).
+void userMsg(const String& text) {
+  int start = 0;
+  while (start <= (int)text.length()) {
+    int nl = text.indexOf('\n', start);
+    if (nl < 0) nl = text.length();
+    Serial2.print("MSG:");
+    Serial2.println(text.substring(start, nl));
+    start = nl + 1;
+  }
+  Serial.printf("[>BLE] %s\n", text.c_str());
+}
+
+String nowString() {
+  time_t t = time(nullptr);
+  struct tm tm;
+  localtime_r(&t, &tm);
+  if (tm.tm_year + 1900 < 2024) return "uptime+" + String(millis() / 1000) + "s";  // chưa đặt giờ (lệnh time qua BLE)
+  char buf[24];
+  strftime(buf, sizeof buf, "%Y-%m-%d %H:%M:%S", &tm);
+  return buf;
+}
+
+// Ghi 1 sự kiện vào events.csv. withPhoto: chụp ảnh kèm để đối chiếu. Trả path ảnh hoặc "".
+static String logEvent(const char* event, bool withPhoto) {
+  String photo = withPhoto ? storageSavePhoto(event) : String();
+  std::string line = nowString().c_str();
+  line += ',';
+  line += event;
+  line += g_state.armed ? ",ARMED," : ",DISARMED,";
+  if (photo.length()) line += photo.c_str();
+  storageAppendLog(line);
+  return photo;
+}
+
+// So trạng thái mới với cũ để GHI SD khi đổi (thông báo lên điện thoại do Node lo, tránh báo trùng).
+static void applyStatus(const SensorState& n) {
+  bool hadState = g_stateSeen;
+  SensorState old = g_state;
+  if (!hadState) old.unoOk = true;
+  g_state = n;
+  g_stateSeen = true;
+  if (hadState && n.armed != old.armed) logEvent(n.armed ? "ARMED" : "DISARMED", false);
+  if (hadState && n.siren != old.siren) logEvent(n.siren ? "SIREN_ON" : "SIREN_OFF", false);
+  if (n.unoOk != old.unoOk) logEvent(n.unoOk ? "UNO_OK" : "UNO_LOST", false);
+}
+
+static String statusText() {
+  SensorState st = sensorState();
+  String s = "📷 CAM: camera " + String(cameraOk() ? "OK" : "LỖI") + " · SD " + String(storageOk() ? "OK" : "LỖI");
+  s += "\n📏 Siêu âm: " + (st.cm < 0 ? String("không đo được") : String(st.cm) + " cm") +
+       " · PIR " + String(st.pir ? "CÓ" : "không");
+  s += "\n🕒 Giờ CAM: " + nowString();
+  s += "\n⏱ Uptime " + String(millis() / 60000) + " phút, PSRAM trống " + String(ESP.getFreePsram() / 1024) + " KB";
+  return s;
+}
+
+// Truy vấn người dùng do Node chuyển sang: Q:STATUS, Q:HISTORY:<n>.
+static void handleQuery(const char* q) {
+  if (!strcmp(q, "STATUS")) {
+    userMsg(statusText());
+  } else if (!strncmp(q, "HISTORY", 7)) {
+    int n = q[7] == ':' ? atoi(q + 8) : 0;
+    n = constrain(n > 0 ? n : 10, 1, 30);
+    String msg = "📜 " + String(n) + " sự kiện gần nhất:";
+    if (!storageOk()) msg += "\n(thẻ SD lỗi)";
+    for (auto& l : storageHistory(n)) msg += "\n" + String(l.c_str());
+    userMsg(msg);
+  }
+}
+
+// TIME:<epoch> từ Node (người dùng đặt giờ qua BLE; Node gửi lại mỗi lần CAM khởi động).
+static void setClock(const char* epoch) {
+  long v = atol(epoch);
+  if (v < 1704067200L) return;  // < 2024-01-01: bỏ
+  struct timeval tv = {v, 0};
+  settimeofday(&tv, nullptr);
+  Serial.printf("[time] %s\n", nowString().c_str());
+}
+
+// Xử lý 1 dòng từ NodeMCU.
+static void handleNode(const char* line) {
+  g_nodeLink.seen(millis());
+  SensorState st;
+  if (parseStatusLine(line, st)) {  // 1 dòng/giây, không in kẻo ngập log
+    applyStatus(st);
+    return;
+  }
+  Serial.printf("[NODE] %s\n", line);
+  if (!strncmp(line, "ALERT:", 6)) {
+    bool clip = mediaAlertClip(line + 6);  // quay ngay từ lúc có sự kiện; ảnh chụp trong logEvent
+    String photo = logEvent(line + 6, true);
+    userMsg(photo.length() ? "📷 Ảnh cảnh báo: " + photo : String("⚠️ Không lưu được ảnh cảnh báo"));
+    if (!clip) userMsg("🎥 Đang có clip khác, cảnh báo này chỉ có ảnh");
+  } else if (!strncmp(line, "LOG:", 4)) {
+    logEvent(line + 4, true);
+  } else if (!strcmp(line, "SNAP")) {
+    mediaSnap();
+  } else if (!strcmp(line, "CLIP")) {
+    userMsg(mediaClip() ? "🎥 Đang quay " + String(CLIP_SECONDS) + "s…" : String("🎥 Đang có clip khác, thử lại sau"));
+  } else if (!strncmp(line, "Q:", 2)) {
+    handleQuery(line + 2);
+  } else if (!strncmp(line, "TIME:", 5)) {
+    setClock(line + 5);
+  }
+}
+
+static void pumpNode() {
+  static char buf[96];
+  static size_t len = 0;
+  while (Serial2.available()) {
+    char c = Serial2.read();
+    if (c == '\n' || len == sizeof(buf) - 1) {
+      buf[len] = 0;
+      if (len) handleNode(buf);
+      len = 0;
+    } else if (c != '\r') {
+      buf[len++] = c;
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+  // In banner TRƯỚC khi đụng IO12 (strapping MTDI): nếu PSRAM=0 thì VDD_SDIO đang 1.8V
+  // (IO12 bị kéo HIGH lúc reset) → cần sửa phần cứng (pulldown IO12 / efuse 3.3V). Xem docs.
+  Serial.printf("\n=== ESP32-CAM security ===  chip %s rev%d, PSRAM %u KB\n", ESP.getChipModel(),
+                ESP.getChipRevision(), ESP.getPsramSize() / 1024);
+  if (ESP.getPsramSize() == 0)
+    Serial.println("[!] PSRAM=0 → nghi IO12 strapping (VDD_SDIO 1.8V). Camera/clip sẽ lỗi. Xem docs/WIRING.md.");
+  Serial2.setRxBufferSize(1024);  // loop có lúc bận ghi SD
+  Serial2.begin(115200, SERIAL_8N1, LINK_RX, LINK_TX);
+  setenv("TZ", TZ_INFO, 1);  // giờ người dùng đặt là giờ địa phương
+  tzset();
+
+  g_cameraOk = cameraInit();
+  if (!g_cameraOk) Serial.println("[cam] KHÔNG có camera — kiểm tra cáp/đế");
+  storageInit();
+  mediaStart();
+
+  Serial2.println();  // IO12 phát ~54 byte rác lúc boot, không có \n: xả để rác không dính vào đầu dòng HELLO bên Node
+  nodeSend("CMD:HELLO");  // báo Node CAM đã online → Node đẩy lại ARM:x hiện tại
+  Serial.println("[link] Serial2 RX IO13 / TX IO12 @115200");
+}
+
+void loop() {
+  pumpNode();
+  // Mất Node thì không còn đường báo ra điện thoại: chỉ ghi SD.
+  LinkWatch::Change ch = g_nodeLink.poll(millis());
+  if (ch == LinkWatch::Change::LOST) logEvent("NODE_LOST", false);
+  else if (ch == LinkWatch::Change::RESTORED) logEvent("NODE_OK", false);
+  // Heartbeat cho Node biết CAM còn sống (Node báo "Mất liên lạc ESP32-CAM" lên điện thoại).
+  static uint32_t lastHb = 0;
+  if (millis() - lastHb >= 1000) {
+    lastHb = millis();
+    Serial2.println("HB");
+  }
+  delay(10);
+}
